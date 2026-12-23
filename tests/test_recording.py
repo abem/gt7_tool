@@ -10,6 +10,8 @@ import os
 import sys
 import time
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import lapstore  # noqa: E402
@@ -41,13 +43,16 @@ def test_receive_uses_time_stamped_in_datagram_callback():
     asyncio.run(run())
 
 
-def test_save_lap_to_file_output_identical_to_json_dump(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compress", [True, False])
+def test_save_lap_to_file_output_identical_to_json_dump(tmp_path, monkeypatch, compress):
     monkeypatch.setattr(main, "LOG_DIR", str(tmp_path))
+    monkeypatch.setitem(main.CONFIG, "recording_gzip", compress)
     parts = [json.dumps(s) for s in SAMPLES]
     main.save_lap_to_file(parts, 3, 63)
     files = os.listdir(tmp_path)
     assert len(files) == 1 and lapstore.LAP_FILE_RE.match(files[0]) and "_CAR-63_Lap-3.json" in files[0]
-    body = open(os.path.join(tmp_path, files[0])).read()
+    assert files[0].endswith(".gz") is compress
+    body = lapstore.open_lap(os.path.join(tmp_path, files[0])).read()
     assert body == json.dumps(SAMPLES)
     assert json.loads(body) == SAMPLES
 

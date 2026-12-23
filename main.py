@@ -1,11 +1,14 @@
 import asyncio
 import csv
+import gzip
 import io
 import json
 import math
 import os
 import re
 import ssl
+import struct
+import sys
 import logging
 import threading
 import time
@@ -15,8 +18,10 @@ from datetime import datetime
 from aiohttp import web
 from yarl import URL
 from telemetry import GT7TelemetryClient
-from decoder import GT7Decoder, CourseEstimator
-from lapstore import LAP_FILE_RE, FEATURE_COLUMNS, FEATURE_QUERY_PARAMS, repace_timestamps, aid_bits
+import lapindex
+from decoder import GT7Decoder
+from lapstore import (LAP_DURATION_GAP_S, LAP_FILE_RE, FEATURE_COLUMNS, FEATURE_QUERY_PARAMS, aid_bits,
+                      lap_stem, read_lap, repace_timestamps)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -312,16 +317,23 @@ def save_lap_to_file(lap_parts, lap_num, car_id=0):
     if not CONFIG.get("recording_enabled", True):
         return
     timestamp = datetime.now().strftime("%Y-%m-%d_%H_%M_%S")
-    filename = f"{LOG_DIR}/{timestamp}_CAR-{car_id}_Lap-{lap_num}.json"
-    body = "[" + ", ".join(lap_parts) + "]"   # json.dump(list) の既定の区切り(", ")と同じ
+    # 圧縮(既定): 大きさは約 1/5。zlib は処理中に GIL を離すので、受信ループを止めない
+    compress = CONFIG.get("recording_gzip", True)
+    ext = "json.gz" if compress else "json"
+    filename = f"{LOG_DIR}/{timestamp}_CAR-{car_id}_Lap-{lap_num}.{ext}"
+    body = ("[" + ", ".join(lap_parts) + "]").encode("utf-8")   # json.dump(list) の既定の区切り(", ")と同じ
+    if compress:
+        body = gzip.compress(body, 1)
 
     # 書込み失敗時の再試行(#434 P1): 一時的なI/Oエラーの自己解消を想定し、
     # 短い待機を挟んで規定回数まで再試行してから退避処理へ進む。
     last_error = None
     for attempt in range(1, SAVE_RETRY_COUNT + 1):
         try:
-            with open(filename, 'w') as f:
+            # 一時名で書いてから名前を変える。索引の更新が、書きかけの記録を読まないように
+            with open(filename + ".tmp", 'wb') as f:
                 f.write(body)
+            os.replace(filename + ".tmp", filename)
             logger.info(f"Saved lap data: {filename} ({len(lap_parts)} samples)")
             return
         except Exception as e:
@@ -336,8 +348,8 @@ def save_lap_to_file(lap_parts, lap_num, car_id=0):
     # 単純破棄していた旧挙動から変更する。
     try:
         os.makedirs(LOG_DIR_FAILED, exist_ok=True)
-        failed_filename = f"{LOG_DIR_FAILED}/{timestamp}_CAR-{car_id}_Lap-{lap_num}_failed.json"
-        with open(failed_filename, 'w') as f:
+        failed_filename = f"{LOG_DIR_FAILED}/{timestamp}_CAR-{car_id}_Lap-{lap_num}_failed.{ext}"
+        with open(failed_filename, 'wb') as f:
             f.write(body)
         logger.error(
             f"Saved lap data to fallback after {SAVE_RETRY_COUNT} failed attempts: "
@@ -395,6 +407,24 @@ def _clear_checkpoint():
 RECORD_SPLIT_JUMP_M = 300.0     # 位置がこれ以上飛び、かつ車速×経過時間の 3 倍を超えたら別の走行(ピットへ戻す・コース変更)
 RECORD_SPLIT_GAP_S = 60.0       # 受信がこれ以上途切れたら別の走行
 RECORD_MIN_SAMPLES = 120        # これ未満の断片(約 2 秒)は保存しない
+RECORD_MAX_SAMPLES = 60 * 60 * 30   # 1 つの記録の上限(30 分)。超えたら保存して続きを新しい記録にする
+RECORD_IDLE_S = 60.0            # 停車がこれ以上続いたら、動き出すまで記録しない(95 分の放置が 914MB になった)
+RECORD_IDLE_KMH = 1.0
+
+
+def _recordable(sample, idle_s):
+    """このサンプルを記録に入れるか(画面への配信には影響しない)。
+
+    リプレイ・メニュー(car_on_track=false)、一時停止・ロード中、長い停車は入れない。リプレイは
+    同じ周回が同じタイムで 2 本目として残り、ラップ番号 -1 の記録は一覧にも整理の対象にも入らなかった。
+    config.json の recording_off_track を true にすると、リプレイも従来どおり記録する。
+    """
+    flags = sample.get("flags") or {}
+    if flags.get("paused") or flags.get("loading"):
+        return False
+    if not flags.get("car_on_track", True) and not CONFIG.get("recording_off_track", False):
+        return False
+    return idle_s < RECORD_IDLE_S
 
 
 def _flush_recording(parts, lap_number, car_id, reason):
@@ -403,6 +433,8 @@ def _flush_recording(parts, lap_number, car_id, reason):
     RECORD_MIN_SAMPLES 未満の断片は捨てる。区切り(#617)でもラップ境界(#641)でも同じ扱い。
     戻り値は保存したかどうか。
     """
+    if not parts:
+        return False
     if len(parts) >= RECORD_MIN_SAMPLES:
         save_lap_to_file(parts, lap_number, car_id)
         return True
@@ -553,6 +585,83 @@ async def broadcast_consumer_task():
             logger.error(f"Broadcast consumer error: {e}", exc_info=True)
 
 
+# ================================================================
+#  周回の索引(lapindex.py)
+# ================================================================
+
+COURSE_UNKNOWN = {"id": "unknown", "name": "", "name_en": "", "name_ja": "", "confidence": 0,
+                  "verified": False, "source": "layout"}
+_live_layouts = []          # ライブの判定に使うレイアウト。索引を更新するたびに新しい list へ差し替える
+_index_task = None
+_index_requested = False
+
+
+def _read_live_layouts():
+    if not os.path.exists(os.path.join(LOG_DIR, lapindex.INDEX_NAME)):
+        return []
+    with lapindex.connect(LOG_DIR) as con:
+        return lapindex.load_layouts(con, confirmed_only=True)
+
+
+async def _reload_live_layouts():
+    global _live_layouts
+    try:
+        _live_layouts = await asyncio.to_thread(_read_live_layouts)
+    except Exception as e:
+        logger.error(f"Lap index read failed: {e}")
+
+
+async def _index_loop():
+    """索引の更新を別プロセスで行う。記録の解析は GIL を 0.3 秒ほど占有し、受信を止めるため。"""
+    global _index_requested
+    await _reload_live_layouts()
+    while _index_requested:
+        _index_requested = False
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, lapindex.__file__, "--data-dir", LOG_DIR,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await proc.communicate()
+            text = out.decode("utf-8", "replace").strip()
+            if proc.returncode != 0:
+                logger.error(f"Lap index update failed (exit={proc.returncode}): {text[-500:]}")
+            else:
+                logger.info(f"Lap index updated: {text.splitlines()[-1] if text else ''}")
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        except Exception as e:
+            logger.error(f"Lap index update failed: {e}")
+        await _reload_live_layouts()
+
+
+def request_index_update():
+    """索引の更新を頼む(実行中なら、終わった後にもう一度だけ走る)。"""
+    global _index_task, _index_requested
+    _index_requested = True
+    if _index_task is None or _index_task.done():
+        _index_task = asyncio.create_task(_index_loop())
+
+
+_index_rows_cache = _StatCache(maxsize=2)
+
+
+def _index_rows():
+    """stem -> 索引の要約。索引が無い・読めないときは空(API は索引なしでも従来どおり動く)。to_thread で呼ぶ。"""
+    path = os.path.join(LOG_DIR, lapindex.INDEX_NAME)
+    try:
+        st = os.stat(path)
+        return _index_rows_cache.get_or_load(path, (st.st_mtime_ns, st.st_size), lambda: lapindex.lap_rows(LOG_DIR))
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logger.error(f"Lap index read failed: {e}")
+        return {}
+
+
 async def telemetry_background_task():
     """バックグラウンドでGT7からのテレメトリデータを受信し続けるタスク。
 
@@ -569,7 +678,8 @@ async def telemetry_background_task():
         accept_any_source=CONFIG.get("telemetry_accept_any_source", False),
     )
     decoder = GT7Decoder()
-    course_estimator = CourseEstimator()
+    course_live = lapindex.LiveMatcher(_live_layouts)
+    course_layouts = _live_layouts      # course_live が使っている一覧(索引の更新で差し替わる)
     fuel_tracker = FuelTracker()
 
     ensure_log_dir()
@@ -583,18 +693,8 @@ async def telemetry_background_task():
     current_lap_number = 0
     checkpoint_written = 0      # チェックポイントへ書き込み済みのサンプル数(#621)
     last_pos = None             # 直前のサンプルの位置(x, z)。記録の区切り(瞬間移動)の判定に使う(#617)
-    course_provisional = None   # ラップ切替直後、投票が終わるまで仮に使う前ラップの確定値(#618)
-    # コース推定ロックイン(#436 B4フォローアップ): course_estimator.estimate_course()
-    # 自体(bounds面積最小選択)は無改変。course_database.jsonの特定コースペアの
-    # バウンディングボックス重複により、1ラップ中に生の推定値が頻繁に入れ替わる
-    # 不安定性が判明した(析の全数調査)ため、ラップ開始からCOURSE_LOCK_VOTE_WINDOW件の
-    # 生推定値を多数決し、以後そのラップ中は確定値に凍結する。lap_count変化(増減とも)で
-    # リセットする(析調査で実績のある「先頭サンプル=100%内部一貫」のラップ単位の粒度を踏襲)。
-    course_lock_id = None       # 確定済みcourse_id(未確定はNone)
-    course_lock_result = None   # 確定済みcourse dict(id/name/name_en/name_ja/confidence/verified/source)
-    course_vote_counts = {}     # id -> 出現回数(投票window中のみ)
-    course_vote_samples = {}    # id -> そのidを得た最初のcourse dict(確定時の代表値)
-    course_vote_count = 0       # 投票windowに入れた生サンプル数
+    course_carried = None       # 前のラップで確定したレイアウト。今のラップで確定するまで引き継ぐ(#618)
+    idle_since = None           # 停車が始まった時刻
     # パケットロス計測(#434 P1): 受理されなかった/破棄されたパケットの累積カウント。
     packet_loss_count = 0
     # 周期的チェックポイント保存(#434 P1): 前回チェックポイントからの経過時間追跡。
@@ -602,6 +702,7 @@ async def telemetry_background_task():
     # 配信キュー溢れ計測(#434 P1-b): telemetry.py側のパケットドロップ(packet_loss_count)
     # とは別に、配信側の遅延蓄積(broadcast_queue満杯による最古メッセージ破棄)を計測する。
     broadcast_drop_count = 0
+    logged_loss = logged_drop = 0       # 最後に警告へ出した値(増えたときだけ警告する)
 
     await client.connect()  # UDP エンドポイント作成（イベントループ上で必要）
 
@@ -668,11 +769,6 @@ async def telemetry_background_task():
                 # 変化検知より前に前倒しで取得する。値自体は従来どおり)
                 lap_count = parsed.get("lap_count", 1)
 
-                # コース推定(#436 B4フォローアップ: ロックイン方式で安定化)
-                # estimate_course()自体(bounds面積最小選択)は無改変。ラップ変化
-                # (増減とも)でロックをリセットし、開始からCOURSE_LOCK_VOTE_WINDOW件の
-                # 生推定値を多数決、以後そのラップ中は確定値に凍結する(析調査で実績の
-                # ある「先頭サンプル=100%内部一貫」をラップ単位の粒度で拡張する設計)。
                 # 記録の区切り(#617): ラップ数の減少(セッション再開)・位置の瞬間移動(ピットへ
                 # 戻す・コース変更)・受信の長い中断では、それまでの蓄積を別の記録として保存し、
                 # このサンプルから新しい記録を始める(短すぎる断片は捨てる)。
@@ -683,6 +779,7 @@ async def telemetry_background_task():
                     await asyncio.to_thread(_flush_recording, current_lap_parts,
                                             current_lap_number, current_lap_car_id, split_reason)
                     await asyncio.to_thread(_clear_checkpoint)
+                    request_index_update()
                     current_lap_parts = []
                     checkpoint_written = 0
                     last_checkpoint_time = current_time
@@ -690,34 +787,19 @@ async def telemetry_background_task():
                     logger.info(f"Recording split: reason={split_reason}, lap {current_lap_number} -> {lap_count}")
                     current_lap_number = lap_count
 
-                if lap_count != current_lap_number or split_reason:
-                    # ラップ切替: 位置が連続なら前のラップの確定値を、投票が終わるまでの仮の値として
-                    # 引き継ぐ(#618。白紙に戻すと、境界ボックスの重なりで揺れる生の推定値が先頭に入る)。
-                    # 区切り(瞬間移動・セッション再開・中断)では白紙に戻す
-                    course_provisional = None if split_reason else course_lock_result
-                    course_lock_id = None
-                    course_lock_result = None
-                    course_vote_counts = {}
-                    course_vote_samples = {}
-                    course_vote_count = 0
-
-                raw_course = course_estimator.estimate_course(
-                    parsed.get("position_x", 0),
-                    parsed.get("position_z", 0)
-                )
-                if course_lock_id is None:
-                    cid = raw_course.get("id", "unknown")
-                    course_vote_counts[cid] = course_vote_counts.get(cid, 0) + 1
-                    course_vote_samples.setdefault(cid, raw_course)
-                    course_vote_count += 1
-                    if course_vote_count >= COURSE_LOCK_VOTE_WINDOW:
-                        course_lock_id = max(course_vote_counts, key=course_vote_counts.get)
-                        course_lock_result = course_vote_samples[course_lock_id]
-                        course_provisional = None
-                    parsed["course"] = course_lock_result if course_lock_id is not None \
-                        else (course_provisional or raw_course)
-                else:
-                    parsed["course"] = course_lock_result
+                # コース: 走行軌跡を既知のレイアウトと照合する(lapindex)。候補が 1 つに絞れるまでは
+                # unknown にし、誤った名前を出さない。ラップが変わっても位置が連続なら前の結果を引き継ぎ、
+                # 新しいラップの照合で違うと分かれば置き換える。区切りと、蓄積の無い間の瞬間移動では白紙に戻す
+                jumped = split_reason or _record_split_reason(
+                    last_pos, parsed, lap_count, current_lap_number, time_delta)
+                if jumped or lap_count != current_lap_number:
+                    course_carried = None if jumped else (course_live.result or course_carried)
+                    course_live.reset()
+                if course_layouts is not _live_layouts and course_live.result is None:
+                    course_layouts = _live_layouts
+                    course_live.set_layouts(course_layouts)
+                layout = course_live.add(parsed.get("position_x"), parsed.get("position_z")) or course_carried
+                parsed["course"] = layout.as_course() if layout else dict(COURSE_UNKNOWN)
 
                 # 燃料計算
                 fuel_data = fuel_tracker.update(
@@ -729,9 +811,15 @@ async def telemetry_background_task():
 
                 # ラップデータ蓄積・保存(lap_count変化検知)。配信用の JSON 文字列をそのまま貯める(#602)
                 part = json.dumps(parsed)
-                if not current_lap_parts:
-                    current_lap_car_id = parsed.get("car_id", 0)
-                current_lap_parts.append(part)
+                if abs(parsed.get("speed_kmh") or 0) >= RECORD_IDLE_KMH:
+                    idle_since = None
+                elif idle_since is None:
+                    idle_since = current_time
+                idle_s = (current_time - idle_since).total_seconds() if idle_since else 0.0
+                if _recordable(parsed, idle_s):
+                    if not current_lap_parts:
+                        current_lap_car_id = parsed.get("car_id", 0)
+                    current_lap_parts.append(part)
                 last_pos = (parsed.get("position_x"), parsed.get("position_z"))
 
                 # 周期的チェックポイント保存(#434 P1): ラップ境界を待たず一定間隔で
@@ -741,23 +829,28 @@ async def telemetry_background_task():
                 if (current_time - last_checkpoint_time).total_seconds() >= CHECKPOINT_INTERVAL_SEC:
                     checkpoint_written = await asyncio.to_thread(
                         _append_checkpoint, current_lap_parts, current_lap_number, checkpoint_written)
-                    if packet_loss_count > 0:
-                        logger.warning(f"Packet loss count (cumulative): {packet_loss_count}")
-                    if broadcast_drop_count > 0:
+                    if packet_loss_count > logged_loss:
+                        logger.warning(f"Packet loss: +{packet_loss_count - logged_loss} (cumulative: {packet_loss_count})")
+                        logged_loss = packet_loss_count
+                    if broadcast_drop_count > logged_drop:
                         # 配信キュー溢れ計測(#434 P1-b): packet_loss_countとは別指標として明示
-                        logger.warning(f"Broadcast queue full, dropped (cumulative): {broadcast_drop_count}")
+                        logger.warning(f"Broadcast queue full, dropped: +{broadcast_drop_count - logged_drop} "
+                                       f"(cumulative: {broadcast_drop_count})")
+                        logged_drop = broadcast_drop_count
                     last_checkpoint_time = current_time
 
                 # ラップ境界検出：lap_countが変化したら保存
                 # 書込はワーカースレッドへ(結合と write だけ。json.dump はしない。#602)。
                 # 旧リストは保存スレッドに渡し切り、以後はここで新リストへ差し替えるので
                 # 書込み中のリストが変更されることはない。
-                if lap_count > current_lap_number and current_lap_number > 0:
+                over_limit = len(current_lap_parts) >= RECORD_MAX_SAMPLES
+                if (lap_count > current_lap_number and current_lap_number > 0) or over_limit:
                     # 短い断片は区切り(#617)と同じく捨てる(#641: 偽パケット 1 個で lap_count を
                     # 進められても、1 パケット 1 ファイルにはならない)
                     await asyncio.to_thread(_flush_recording, current_lap_parts, current_lap_number,
-                                            current_lap_car_id, "lap_boundary")
+                                            current_lap_car_id, "max_length" if over_limit else "lap_boundary")
                     await asyncio.to_thread(_clear_checkpoint)
+                    request_index_update()
                     current_lap_parts = []
                     checkpoint_written = 0
                     last_checkpoint_time = current_time
@@ -1292,6 +1385,31 @@ def _int_query(request, name, default, lo, hi):
     return value
 
 
+_raw_size_cache = {}
+
+
+def _raw_size(path, st):
+    """展開後のバイト数。画面は「読み込みの重さ」の目安(再生の間引き・候補から外す基準)に使う。
+
+    gzip の末尾 4 バイトが展開後の大きさ。同じ版のファイルは開き直さない。
+    """
+    if not path.endswith(".gz"):
+        return st.st_size
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _raw_size_cache.get(path)
+    if hit is None or hit[0] != key:
+        try:
+            with open(path, "rb") as f:
+                f.seek(-4, os.SEEK_END)
+                hit = (key, struct.unpack("<I", f.read(4))[0])
+        except (OSError, struct.error):
+            return st.st_size
+        if len(_raw_size_cache) > 20000:
+            _raw_size_cache.clear()
+        _raw_size_cache[path] = hit
+    return hit[1]
+
+
 def _scan_lap_files(date_filter, car_id_filter, log_dir=LOG_DIR, source="recorded"):
     """log_dir を走査しメタデータ一覧を返す(内容は読まない。to_thread で実行)。
     log_dir/source は#177/#178のインポート一覧統合用(既定はgt7data/・recordedで従来どおり)。
@@ -1309,7 +1427,9 @@ def _scan_lap_files(date_filter, car_id_filter, log_dir=LOG_DIR, source="recorde
                     continue
                 if car_id_filter is not None and meta["car_id"] != car_id_filter:
                     continue
-                meta["size_bytes"] = entry.stat().st_size
+                st = entry.stat()
+                meta["size_bytes"] = _raw_size(entry.path, st)
+                meta["disk_bytes"] = st.st_size
                 meta["source"] = source
                 entries.append(meta)
     except FileNotFoundError:
@@ -1343,8 +1463,17 @@ async def api_laps_list_handler(request):
         entries = entries + imported
         entries.sort(key=lambda m: m["recorded_at"], reverse=True)
 
+    laps = entries[offset:offset + limit]
+    rows = await asyncio.to_thread(_index_rows)
+    for lap in laps:
+        row = rows.get(lap_stem(lap["file"])) if lap["source"] == "recorded" else None
+        if row:
+            # 索引にある記録だけに付く。画面は、全文を読まずに候補を絞るのに使う
+            lap.update({"laptime_ms": row["laptime_ms"], "distance_m": row["distance_m"],
+                        "complete": row["complete"], "on_track": row["on_track"],
+                        "course_id": row["course"]["id"] if row["course"] else None})
     return web.json_response(
-        {"total": len(entries), "laps": entries[offset:offset + limit]},
+        {"total": len(entries), "laps": laps},
         headers={'Cache-Control': 'no-cache'}
     )
 
@@ -1356,10 +1485,7 @@ def _load_lap_file(path, fields, every, output_format='json'):
     dumps(またはCSV変換)もイベントループを塞ぎ得るため、直列化までこの関数内で済ませる。
     output_format: 'json'(既定、従来どおり)・'csv'(#174/#175)・'fastf1'(#434 P2)。
     """
-    with open(path, 'r') as f:
-        data = json.load(f)
-    if not isinstance(data, list):
-        raise ValueError("lap file is not a sample array")
+    data = read_lap(path)
     _repace_timestamps(data)   # #602: 詰まった受信時刻を並べ直す(間引きの前に、全サンプルで)
     want_aids = "aids" in fields   # 仮想フィールド(#628): 運転支援の作動ビット(flags 等を送るより小さい)
     samples = []
@@ -1403,14 +1529,8 @@ def _course_counts(data):
 
 
 def _is_multi_course(courses):
-    return sum(1 for n in courses.values() if n > MULTI_COURSE_MIN_SAMPLES) > 1
-
-
-# 受信時刻差がこれ以上のサンプル間は「記録の中断」(メニュー放置・一時停止等)と
-# みなし、所要時間の近似に算入しない。実測: 2026-07-15ファイルに83,926sの単一
-# ギャップがあり、単純な先頭↔最終差(84,195s)は無意味、クランプ後(268.9s)は
-# サンプル数/60Hz(270s)と一致。
-LAP_DURATION_GAP_S = 2.0
+    # unknown は「まだ判定できていない区間」で、別のコースではない
+    return sum(1 for cid, n in courses.items() if cid != "unknown" and n > MULTI_COURSE_MIN_SAMPLES) > 1
 
 
 def _lap_duration_approx_ms(data):
@@ -1526,7 +1646,7 @@ async def api_lap_detail_handler(request):
         _lap_detail_cache.put(cache_key, result, len(body_data.encode('utf-8')))
 
     if output_format == "csv":
-        csv_name = re.sub(r'\.json$', '.csv', name)
+        csv_name = lap_stem(name) + '.csv'
         return web.Response(
             text=body_data, content_type='text/csv', charset='utf-8',
             headers={
@@ -1537,7 +1657,7 @@ async def api_lap_detail_handler(request):
 
     if output_format == "fastf1":
         # #434 P2: FastF1互換CSV(既存csvダウンロードと別枠、ファイル名で区別)
-        fastf1_name = re.sub(r'\.json$', '_fastf1.csv', name)
+        fastf1_name = lap_stem(name) + '_fastf1.csv'
         return web.Response(
             text=body_data, content_type='text/csv', charset='utf-8',
             headers={
@@ -1552,6 +1672,14 @@ async def api_lap_detail_handler(request):
     course_raw = first.get("course")
     if isinstance(course_raw, dict):
         course = {k: course_raw.get(k) for k in ("id", "name_ja", "name_en")}
+    multi_course = _is_multi_course(courses)
+    row = None
+    if os.path.dirname(filepath) == LOG_DIR:
+        row = (await asyncio.to_thread(_index_rows)).get(lap_stem(name))
+    if row and row["course"]:
+        # 走行軌跡で決めたレイアウトを優先する。記録に書かれた旧来の名前は、開始位置だけで決めた不正確なもの
+        course = {k: row["course"][k] for k in ("id", "name_ja", "name_en")}
+        multi_course = False
 
     meta.update({
         "samples_total": samples_total,
@@ -1563,7 +1691,8 @@ async def api_lap_detail_handler(request):
         # #617: 記録が複数のコースを含むか(セッションをまたいだ古い記録)。REVIEW の一覧に印を出し、
         # ラップ推移・過去ベスト・予測の参照距離の候補から外す
         "courses": courses,
-        "multi_course": _is_multi_course(courses),
+        "multi_course": multi_course,
+        "on_track": row["on_track"] if row else None,
     })
     # samples は to_thread 内で直列化済み。meta だけここで dumps して結合する
     body = '{"meta": ' + json.dumps(meta) + ', "samples": ' + body_data + '}'
@@ -1671,6 +1800,39 @@ PREDICT_FEATURE_RANGES = {
     "avg_brake_pct": (0.0, 100.0),
     "avg_tyre_temp": (None, None),
 }
+
+
+LAYOUT_NAME_MAX = 60
+
+
+async def api_layouts_handler(request):
+    """GET /api/layouts — 走行軌跡から見つけたレイアウトの一覧。"""
+    def load():
+        return [{"id": lay.id, "course_id": "layout_%d" % lay.id, "name": lay.name,
+                 "display_name": lay.display_name(), "distance_m": round(lay.distance), "laps": lay.laps}
+                for lay in _read_live_layouts()]
+    return web.json_response({"layouts": await asyncio.to_thread(load)}, headers={'Cache-Control': 'no-cache'})
+
+
+async def api_layout_rename_handler(request):
+    """POST /api/layouts/{id} {"name": "..."} — レイアウトに名前を付ける(空文字で既定の名前に戻す)。"""
+    if _cross_site_request(request):
+        return web.json_response({"error": "cross-site request rejected"}, status=403)
+    try:
+        layout_id = int(request.match_info["id"])
+        name = (await request.json())["name"]
+        if not isinstance(name, str):
+            raise TypeError("name must be a string")
+    except (ValueError, KeyError, TypeError):
+        return web.json_response({"error": "body must be {\"name\": string}"}, status=400)
+    name = re.sub(r'[\x00-\x1f\x7f]', '', name).strip()
+    if len(name) > LAYOUT_NAME_MAX:
+        return web.json_response({"error": f"name is too long (max {LAYOUT_NAME_MAX})"}, status=400)
+    if not os.path.exists(os.path.join(LOG_DIR, lapindex.INDEX_NAME)) or \
+            not await asyncio.to_thread(lapindex.rename_layout, LOG_DIR, layout_id, name):
+        return web.json_response({"error": "not found"}, status=404)
+    await _reload_live_layouts()
+    return web.json_response({"id": layout_id, "name": name})
 
 
 # gated_groups.json の解析済み内容のキャッシュ(#573、(mtime_ns, size)がキー)。
@@ -1957,6 +2119,7 @@ async def on_startup(app):
     global _telemetry_supervisor_task
     logger.info("Starting telemetry background task (supervised)...")
     _telemetry_supervisor_task = asyncio.create_task(telemetry_supervisor())
+    request_index_update()      # 索引に無い記録を足す(初回は全記録。別プロセスで低い優先度)
 
 
 async def on_cleanup(app):
@@ -1975,6 +2138,12 @@ async def on_cleanup(app):
             pass
         logger.info("Telemetry supervisor shut down.")
     _telemetry_supervisor_task = None
+    if _index_task is not None and not _index_task.done():
+        _index_task.cancel()
+        try:
+            await _index_task
+        except asyncio.CancelledError:
+            pass
 
 
 def build_ssl_context():
@@ -2002,6 +2171,8 @@ def build_app(with_telemetry=True):
     app.router.add_get('/api/laps', api_laps_list_handler)
     app.router.add_post('/api/laps/import', api_laps_import_handler)
     app.router.add_get('/api/laps/{file}', api_lap_detail_handler)
+    app.router.add_get('/api/layouts', api_layouts_handler)
+    app.router.add_post('/api/layouts/{id:\\d+}', api_layout_rename_handler)
     app.router.add_get('/api/predict/laptime', api_predict_laptime_handler)
     app.router.add_post('/api/diag', api_diag_handler)
     app.router.add_get('/', index_handler)

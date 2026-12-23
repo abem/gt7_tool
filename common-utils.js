@@ -195,3 +195,14 @@ function gtBindRowHighlight(table, o) {
         }
     });
 }
+
+/**
+ * 一覧(/api/laps)の 1 件が、courseId の完全な 1 周である可能性があるか。
+ * 索引に無い記録(項目が付かない)は、読み込むまで分からないので true。
+ */
+function gtLapMayMatchCourse(lap, courseId) {
+    if (lap.course_id === undefined) {
+        return true;
+    }
+    return lap.course_id === courseId && lap.complete !== false && lap.on_track !== false;
+}

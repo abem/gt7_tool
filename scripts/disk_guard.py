@@ -111,7 +111,7 @@ def emergency_stage_to_trash(retention):
     os.makedirs(dest, exist_ok=True)
     moved_total = 0
     for _ in range(20):  # 暴走防止の上限(candidates全件を回るには十分な回数)
-        keep = R.load_keep_list(DATA_DIR)
+        keep = R.protected_names(DATA_DIR, retention)
         candidates, _ = R.scan_candidates(DATA_DIR)
         targets, _ = R.select_targets(candidates, keep, retention, now)
         if not targets:

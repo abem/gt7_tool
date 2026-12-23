@@ -97,8 +97,7 @@ def _assigned_regex_pattern(path, name):
 
 
 def test_rotate_script_regex_matches_lapstore():
-    """scripts/gt7data_rotate.py は root の cron がコンテナ外で動かすため lapstore を import しない。
-    手書きのコピーが lapstore.LAP_FILE_RE からずれたら、ここで止める。"""
+    """scripts/gt7data_rotate.py が持つ手書きのコピーが lapstore.LAP_FILE_RE からずれたら、ここで止める。"""
     pattern = _assigned_regex_pattern(os.path.join(ROOT, "scripts", "gt7data_rotate.py"), "LAP_FILE_RE")
     assert pattern == lapstore.LAP_FILE_RE.pattern
 
@@ -106,7 +105,7 @@ def test_rotate_script_regex_matches_lapstore():
 def test_saved_filename_format_matches_regex():
     """main.py が書くファイル名の書式(2か所)が、LAP_FILE_RE に一致し続けること。"""
     src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    assert src.count('_CAR-{car_id}_Lap-{lap_num}.json"') == 1          # save_lap_to_file
+    assert src.count('_CAR-{car_id}_Lap-{lap_num}.{ext}"') == 1          # save_lap_to_file
     assert src.count('_CAR-{car_id}_Lap-{lap_num + attempt}.json"') == 1  # 取込(_write_imported_lap)
     assert src.count("strftime('%Y-%m-%d_%H_%M_%S')") + src.count('strftime("%Y-%m-%d_%H_%M_%S")') >= 1
     name = "2026-10-09_12_34_56_CAR-3346_Lap-7.json"

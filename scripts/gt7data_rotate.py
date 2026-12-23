@@ -16,6 +16,8 @@ gt7data/ のラップ記録を「期間・容量上限」でローテーショ�
      物理削除は trash 内で trash_days 経過したものだけ。
   4. 保護リスト: <data-dir>/.rotate_keep に記載されたファイル名は常に対象外
      (ベストラップ等の手動ピン留め)。
+     加えて、車種×コースごとの速い順 keep_best_laps 本(既定 3)を自動で守る(索引 lapindex.py を使う)。
+     索引を更新できないときは、ベストを消さないよう --apply を拒否する(exit 2 → ラッパーが通知)。
   5. 50%セーフティ: 対象が候補総数の50%を超える場合は誤設定とみなし中断する。
   6. 命名一致のみ: main.py の保存命名(LAP_FILE_RE)に完全一致するファイルだけを
      扱う。変則名・BU・他ファイルには一切触れない。
@@ -35,7 +37,7 @@ from datetime import datetime, timedelta
 
 # main.py の save_lap_to_file 命名形式と同一(完全一致のみ対象)
 LAP_FILE_RE = re.compile(
-    r'^(\d{4})-(\d{2})-(\d{2})_(\d{2})_(\d{2})_(\d{2})_CAR-(\d+)_Lap-(\d+)\.json$'
+    r'^(\d{4})-(\d{2})-(\d{2})_(\d{2})_(\d{2})_(\d{2})_CAR-(\d+)_Lap-(\d+)\.json(?:\.gz)?$'
 )
 
 KEEP_FILENAME = ".rotate_keep"
@@ -44,8 +46,13 @@ SAFETY_FRACTION = 0.5
 # 既定パス: このスクリプトの親ディレクトリ(=リポジトリルート)基準
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+sys.path.insert(0, REPO_ROOT)
+import lapindex  # noqa: E402  標準ライブラリだけで動く
+import lapstore  # noqa: E402
+
 DEFAULTS = {
     "enabled": False,
+    "keep_best_laps": 3,
     "max_total_gb": 20,
     "max_age_days": 180,
     "trash_days": 14,
@@ -101,6 +108,15 @@ def load_keep_list(data_dir):
                 line = line.strip()
                 if line and not line.startswith("#"):
                     keep.add(line)
+    return keep
+
+
+def protected_names(data_dir, retention):
+    """対象から外すファイル名: .rotate_keep に書かれたものと、車種×コースごとのベスト周回。"""
+    keep = load_keep_list(data_dir)
+    best = lapindex.best_stems(data_dir, int(retention.get("keep_best_laps", DEFAULTS["keep_best_laps"])))
+    if best:
+        keep.update(n for n in os.listdir(data_dir) if LAP_FILE_RE.match(n) and lapstore.lap_stem(n) in best)
     return keep
 
 
@@ -213,7 +229,14 @@ def main():
         return 2
 
     now = datetime.now()
-    keep = load_keep_list(data_dir)
+    try:
+        if args.apply:
+            added, gone = lapindex.update_index(data_dir, log=logging.info)
+            logging.info(f"lap index: added={added} removed={gone}")
+        keep = protected_names(data_dir, retention)
+    except Exception as e:      # noqa: BLE001  ベストが分からないまま消さない
+        logging.error(f"REFUSED: 周回の索引を使えないため、ベスト周回を保護できません: {e}")
+        return 2
     candidates, skipped = scan_candidates(data_dir)
     targets, kept = select_targets(candidates, keep, retention, now)
 
@@ -224,7 +247,7 @@ def main():
     for name in skipped:
         logging.info(f"  SKIP(non-matching): {name}")
     for c in kept:
-        logging.info(f"  KEEP(.rotate_keep): {c['name']}")
+        logging.info(f"  KEEP: {c['name']}")
     for c, reason in targets:
         logging.info(f"  TARGET({reason}): {c['name']} "
                      f"({c['size']/1e6:.1f}MB, {c['recorded_at']:%Y-%m-%d})")

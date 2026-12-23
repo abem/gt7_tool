@@ -115,6 +115,7 @@ GT7 Telemetry Dashboardは、クライアント-サーバーアーキテクチ�
 | `main.py` | エントリーポイント・HTTP/WSサーバ・周回の記録。越境リクエスト（`Origin` 不一致・`Sec-Fetch-Site: cross-site`）は `/ws`・取り込み・診断ログで 403（#642） | `build_app`（#622、テストから受信なしで組み立てる）, `FuelTracker`, `websocket_handler`, `_cross_site_request`（#642）, `telemetry_background_task`, `telemetry_supervisor`, `_heartbeat_loop`, `_record_split_reason`（#617）, `_flush_recording`（#641）, `_append_checkpoint`（#621）, `_load_lap_file`, `_csv_cell`（#643）, `on_startup`, `on_cleanup` |
 | `telemetry.py` | UDP通信管理（非同期・`asyncio.DatagramProtocol` ベース）。送信元が `ps5_ip` 以外のデータグラムは捨てる（#641。復号できることは「GT7 の形式」の証明にしかならず、LAN の誰でも作れるため。認証ではなく多層防御の 1 層） | `GT7TelemetryClient`, `_TelemetryProtocol` |
 | `decoder.py` | パケット復号・解析 (A/B/~ 対応)。1024 バイト超は復号しない、非有限 float を含むパケットは捨てる（#641） | `GT7Decoder`, `CourseEstimator` |
+| `lapindex.py` | 周回の索引（`gt7data/.lapindex.sqlite`）と、走行軌跡によるコースの判定。標準ライブラリのみ。サーバーは別プロセスで更新する（解析が GIL を占有して受信を止めるため） |
 | `lapstore.py` | 記録ファイルに関する共有定義（標準ライブラリのみ。`main.py` と `train_laptime_model.py` が参照。#574）: ファイル名の規則、予測の特徴量の列、詰まった受信時刻の並べ直し（#602）、運転支援の作動ビット（#628） | `LAP_FILE_RE`, `FEATURE_COLUMNS`, `FEATURE_QUERY_PARAMS`, `repace_timestamps`, `aid_bits` |
 | `train_laptime_model.py` | ラップタイム予測モデルのオフライン学習（コース×車種ごと。時系列の検証と品質ゲート。イメージには入れず、`docker compose run` でマウントして実行。[API.md](API.md) 参照） | `filter_group_outliers`, `_time_ordered_split` |
 
@@ -207,7 +208,7 @@ GT7 Telemetry Dashboardは、クライアント-サーバーアーキテクチ�
 | `requirements.txt` | Python依存パッケージ（aiohttp / pycryptodome、予測の推論に scikit-learn / numpy / joblib、学習に pandas、テストに pytest）。e2e 用の playwright / Pillow は `requirements-dev.txt`（イメージに入れない） |
 | `uplot.min.js` | uPlotグラフライブラリ |
 | `uplot.min.css` | uPlotスタイルシート |
-| `scripts/` | ホストの cron で動く運用スクリプト（`gt7data_rotate.py` + `rotate_cron_wrapper.py`: 記録の世代管理（root の cron でコンテナ外から実行するため `lapstore.py` を import せず、正規表現の一致は `tests/test_lapstore.py` で固定）、`disk_guard.py`: ディスク監視と週次ジョブの見張り（#632）、`retrain_cron_wrapper.py`: 予測モデルの週次再学習（#626）、`alert_notify.py`: 通知の共通部）と、開発用の使い捨てスクリプト。[scripts/README.md](../scripts/README.md)。本番のイメージには入れない |
+| `scripts/` | ホストの cron で動く運用スクリプト（`gt7data_rotate.py` + `rotate_cron_wrapper.py`: 記録の世代管理（root の cron でコンテナ外から実行。ベスト周回の保護に、標準ライブラリだけで動く `lapindex.py` / `lapstore.py` を import する。正規表現の一致は `tests/test_lapstore.py` で固定）、`disk_guard.py`: ディスク監視と週次ジョブの見張り（#632）、`retrain_cron_wrapper.py`: 予測モデルの週次再学習（#626）、`alert_notify.py`: 通知の共通部）と、開発用の使い捨てスクリプト。[scripts/README.md](../scripts/README.md)。本番のイメージには入れない |
 
 ## データフロー
 

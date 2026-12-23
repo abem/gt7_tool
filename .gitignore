@@ -9,8 +9,10 @@ __pycache__/
 dist/
 build/
 
-# Data logs
-gt7data/
+# Data logs(gt7data と gt7data_trash はシンボリックリンクのことがあるので、末尾に / を付けない)
+/gt7data
+/gt7data_trash
+/gt7data_imported
 *.log
 
 # 学習済みMLモデルアーティファクト(train_laptime_model.py、#434 P5 Stage1)。

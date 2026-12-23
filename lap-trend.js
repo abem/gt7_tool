@@ -311,7 +311,7 @@
         const sel = typeof reviewState !== 'undefined' ? reviewState : {};
         const lapsAll = sel.laps || [];
         const target = lapsAll
-            .filter(function(l) { return l.car_id === car; })
+            .filter(function(l) { return l.car_id === car && gtLapMayMatchCourse(l, course); })
             .sort(function(x, y) { return (y.recorded_at || '') < (x.recorded_at || '') ? -1 : 1; })
             .slice(0, MAX_LAPS);
         if (target.length === 0) {

@@ -14,6 +14,7 @@
 | ファイル | 役割 | 稼働 |
 |----------|------|------|
 | `gt7data_rotate.py` | gt7data の保存ポリシー（期限切れの trash 退避・削除）。既定は dry-run、`--apply` で実行 | `rotate_cron_wrapper.py` 経由で、root の cron（週次、日曜 03:00）が実行。実行ごとのログは `scripts/logs/rotate_*.log` |
+| `compress_laps.py` | 既存の `.json` の記録を `.json.gz` に圧縮する（1 回きりの移行用）。読み戻して一致を確かめてから元を消す。既定は表示のみ | 手動（`sudo python3 scripts/compress_laps.py --apply`） |
 | `retrain_cron_wrapper.py` | ラップタイム予測モデルの週次再学習（#626）。`docker compose run` で `train_laptime_model.py` を実行し、`scripts/logs/retrain_*.log` に記録（最新 12 本を残す）。失敗（docker が見つからない等の例外も含む）・品質ゲートを通る組の減少を通知。タイムアウト時はコンテナ `gt7_tool_retrain` を止める。終了コードは常に 0 | **登録を確認済み（2026-10-15）**: 利用者 abem の crontab（docker を使えるため root 不要）に `0 4 * * 0 /usr/bin/python3 /home/abem/Projects/gt7/gt7_tool/scripts/retrain_cron_wrapper.py`（週次ローテーションの後。初回は 2026-10-19） |
 | `rotate_cron_wrapper.py` | 週次 rotate の終了コードを見て、0 以外なら通知する。本家を起動できない例外・2 時間のタイムアウトでも通知して終了コードは常に 0（#631。テストは `tests/test_rotate_cron_wrapper.py`） | **稼働を確認済み（2026-09-30）**: root の crontab に `0 3 * * 0 python3 …/rotate_cron_wrapper.py >> scripts/logs/rotate_cron.log 2>&1`（週次、日曜 03:00）が登録済み |
 | `disk_guard.py` | ディスク使用率の監視（85% 警告 / 90% 緊急）。**「/」と、gt7data が載るファイルシステム（現在は /data）の両方**を見る。緊急時は gt7data の新規対象を trash へ退避（物理削除はしない）。**週次ジョブの見張り（#632）**: 各ラッパーが実行のたびに書く目印 `scripts/logs/.rotate_last_run` / `.retrain_last_run` が 8 日より古ければ「週次ジョブが実行されていない」を通知（24 時間に 1 回。目印が無ければ `rotate_*.log` / `retrain_*.log` の名前の日付で代替。どちらも無い種類は見ない） | root の cron（`0 */4 * * *`、4時間ごと。**稼働を確認済み**、`scripts/logs/disk_guard.log` に「/」と gt7data の両方の使用率が出る） |

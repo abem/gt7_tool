@@ -52,6 +52,7 @@ TRAIN_CMD = [
     DOCKER, "compose", "run", "--rm", "--no-deps", "-T", "--name", CONTAINER_NAME,
     "-v", f"{REPO}/train_laptime_model.py:/app/train_laptime_model.py:ro",
     "-v", f"{REPO}/lapstore.py:/app/lapstore.py:ro",
+    "-v", f"{REPO}/lapindex.py:/app/lapindex.py:ro",
     "gt7_tool", "python", "-B", "train_laptime_model.py",
 ]
 

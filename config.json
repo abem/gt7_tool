@@ -7,11 +7,14 @@
     "ssl_cert": "ssl/server-cert.pem",
     "ssl_key": "ssl/server-key.pem",
     "recording_enabled": true,
+    "recording_gzip": true,
+    "recording_off_track": false,
     "telemetry_accept_any_source": false,
     "data_retention": {
         "enabled": true,
         "max_total_gb": 20,
         "max_age_days": 180,
+        "keep_best_laps": 3,
         "trash_days": 14
     }
 }

@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""周回の索引と、走行軌跡によるコース(レイアウト)の判定。標準ライブラリだけで動く。
+
+索引 gt7data/.lapindex.sqlite:
+  laps    … 記録 1 本ごとの要約(ラップタイム・距離・軌跡・判定したレイアウト)。記録から作り直せる。
+  layouts … 走行軌跡から見つけたレイアウトと、利用者が付けた名前。**名前は記録から作り直せない**ので、
+            索引を作り直すときも layouts は消さない(--rebuild は laps だけを消す)。
+
+記録の解析は 1 本 0.3 秒ほど GIL を占有し、受信ループを止める。サーバーは必ず別プロセスで動かす:
+    python3 lapindex.py --data-dir gt7data            # 索引に無い記録だけを足す
+    python3 lapindex.py --data-dir gt7data --rebuild  # laps を作り直す
+
+判定の考え方: 旧来の CourseEstimator は開始位置がどの長方形に入るかだけを見ていて、原点の近くから始まる
+コースはどれも「goodwood」になっていた。ここでは、周回の軌跡が既知のレイアウトの軌跡に重なるか
+(一致率・被覆率・走行方向・距離)で決める。どれとも一致しない完全な 1 周は、新しいレイアウトとして登録する。
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import math
+import os
+import sqlite3
+import sys
+
+import lapstore
+
+INDEX_NAME = ".lapindex.sqlite"
+LOCK_NAME = ".lapindex.lock"
+
+PATH_STEP_M = 20.0          # 軌跡の間隔
+MATCH_RADIUS_M = 25.0       # 既知の軌跡からこの距離以内なら「重なる」(コース幅 + ラインの違い)
+MATCH_MIN_INSIDE = 0.95     # 周回の点のうち、重なる割合
+MATCH_MIN_COVER = 0.95      # 既知の軌跡のうち、周回が通った割合(完全な 1 周のとき)
+MATCH_MIN_FORWARD = 0.8     # 同じ向きに進んだ割合(逆走コースを別のものにする)
+MATCH_DIST_TOL = 0.05       # 距離の差(完全な 1 周のとき。オーバルは走る車線だけで 3% 変わる。取り違えは一致率と被覆率で防ぐ)
+CLOSED_M = 60.0             # 始点と終点がこれ以内なら完全な 1 周
+MIN_LAP_M = 1000.0
+JUMP_M = 120.0              # 1 サンプルでこれを超える移動は瞬間移動(他のモジュールと同じ)
+LIVE_MIN_POINTS = 25        # ライブで判定を始める点の数(約 500m)
+MIN_LAYOUT_LAPS = 2         # この周回数が揃うまで、レイアウトを確定として扱わない(コースカット等の 1 回きりを出さない)
+
+
+# ---------------------------------------------------------------- 軌跡
+
+class PathBuilder:
+    """位置を順に受け取り、PATH_STEP_M ごとの点と走行距離を作る。"""
+
+    def __init__(self):
+        self.points = []
+        self.distance = 0.0
+        self.jumps = 0
+        self._prev = None
+        self._since = 0.0
+
+    def add(self, x, z):
+        """新しい点を足したら True。"""
+        if x is None or z is None:
+            return False
+        if self._prev is None:
+            self._prev = (x, z)
+            self.points.append((x, z))
+            return True
+        step = math.hypot(x - self._prev[0], z - self._prev[1])
+        self._prev = (x, z)
+        if step > JUMP_M:
+            self.jumps += 1
+            self._since = 0.0
+            self.points.append((x, z))
+            return True
+        self.distance += step
+        self._since += step
+        if self._since >= PATH_STEP_M:
+            self._since = 0.0
+            self.points.append((x, z))
+            return True
+        return False
+
+
+class Layout:
+    """既知のレイアウト。軌跡の点を格子で引けるようにして持つ。"""
+
+    def __init__(self, layout_id, name, distance, points, laps=0):
+        self.id = layout_id
+        self.name = name
+        self.distance = distance
+        self.points = [tuple(p) for p in points]
+        self.laps = laps
+        self._grid = {}
+        for i, (x, z) in enumerate(self.points):
+            self._grid.setdefault(self._cell(x, z), []).append(i)
+
+    @staticmethod
+    def _cell(x, z):
+        return (math.floor(x / MATCH_RADIUS_M), math.floor(z / MATCH_RADIUS_M))
+
+    def near(self, x, z):
+        """半径内の点の番号(近い順)。"""
+        cx, cz = self._cell(x, z)
+        found = []
+        for gx in (cx - 1, cx, cx + 1):
+            for gz in (cz - 1, cz, cz + 1):
+                for i in self._grid.get((gx, gz), ()):
+                    px, pz = self.points[i]
+                    d = math.hypot(px - x, pz - z)
+                    if d <= MATCH_RADIUS_M:
+                        found.append((d, i))
+        found.sort()
+        return [i for _d, i in found]
+
+    def display_name(self):
+        return self.name or "コース %d (%.2fkm)" % (self.id, self.distance / 1000.0)
+
+    def as_course(self, confidence=1.0):
+        """記録・WebSocket の course と同じ形。id は記録された旧来の id と衝突しない。"""
+        name = self.display_name()
+        return {"id": "layout_%d" % self.id, "name": name, "name_en": name, "name_ja": name,
+                "confidence": confidence, "verified": bool(self.name), "source": "layout"}
+
+
+class Matcher:
+    """1 つのレイアウトに対する一致を、点を足しながら数える。"""
+
+    def __init__(self, layout):
+        self.layout = layout
+        self.total = 0
+        self.inside = 0
+        self.forward = 0
+        self.moves = 0
+        self.covered = set()
+        self._last = None
+
+    def add(self, x, z):
+        self.total += 1
+        near = self.layout.near(x, z)
+        if not near:
+            self._last = None
+            return
+        self.inside += 1
+        self.covered.update(near)
+        n = len(self.layout.points)
+        here = near[0]
+        if self._last is not None:
+            # 立体交差・並走区間では別の区間の点も近くにある。前の点から見て自然に続く点を優先する
+            here = min(near, key=lambda i: min((i - self._last) % n, (self._last - i) % n))
+            delta = (here - self._last) % n
+            if delta:
+                self.moves += 1
+                if delta < n / 2:
+                    self.forward += 1
+        self._last = here
+
+    def fits(self):
+        """ここまでの点が、このレイアウトを同じ向きに走っていると言えるか。"""
+        return (self.total > 0 and self.inside >= MATCH_MIN_INSIDE * self.total and
+                self.moves > 0 and self.forward >= MATCH_MIN_FORWARD * self.moves)
+
+    def cover(self):
+        return len(self.covered) / max(1, len(self.layout.points))
+
+
+def match_path(points, distance, closed, layouts):
+    """軌跡に合うレイアウトを返す(無い・1 つに絞れなければ None)。"""
+    hits = []
+    for lay in layouts:
+        if closed and abs(lay.distance - distance) > MATCH_DIST_TOL * max(lay.distance, distance):
+            continue
+        m = Matcher(lay)
+        for x, z in points:
+            m.add(x, z)
+        if not m.fits():
+            continue
+        if closed:
+            if m.cover() >= MATCH_MIN_COVER:
+                hits.append((m.inside / m.total + m.cover(), lay))
+        elif m.total >= LIVE_MIN_POINTS:
+            hits.append((0.0, lay))
+    if not hits:
+        return None
+    if closed:
+        return max(hits, key=lambda h: h[0])[1]
+    return hits[0][1] if len(hits) == 1 else None     # 途中までの走行は、候補が 1 つのときだけ決める
+
+
+class LiveMatcher:
+    """走行中の判定。候補が 1 つに絞れるまで None を返す(誤った名前を出さない)。"""
+
+    def __init__(self, layouts):
+        self.set_layouts(layouts)
+
+    def set_layouts(self, layouts):
+        self.layouts = list(layouts)
+        self.reset()
+
+    def reset(self):
+        self.path = PathBuilder()
+        self.matchers = [Matcher(lay) for lay in self.layouts]
+        self.result = None
+
+    def add(self, x, z):
+        """位置を足し、確定したレイアウトか None を返す。確定後は reset まで変わらない。"""
+        if self.result is not None:
+            return self.result
+        if self.path.add(x, z):
+            for m in self.matchers:
+                m.add(*self.path.points[-1])
+            if len(self.path.points) >= LIVE_MIN_POINTS:
+                hits = [m for m in self.matchers if m.fits()]
+                if len(hits) == 1:
+                    self.result = hits[0].layout
+        return self.result
+
+
+# ---------------------------------------------------------------- 索引
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS layouts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '', distance REAL NOT NULL, points TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS laps (
+  stem TEXT PRIMARY KEY, car_id INTEGER, lap_number INTEGER, samples INTEGER, laptime_ms INTEGER,
+  distance REAL, closed INTEGER, on_track INTEGER, layout_id INTEGER, points TEXT, error TEXT);
+CREATE INDEX IF NOT EXISTS laps_layout ON laps(layout_id);
+"""
+
+
+@contextlib.contextmanager
+def connect(data_dir):
+    """索引を開く(無ければ作る)。with を抜けるとコミットして閉じる。"""
+    con = sqlite3.connect(os.path.join(data_dir, INDEX_NAME), timeout=15)
+    con.row_factory = sqlite3.Row
+    try:
+        con.executescript(SCHEMA)
+        with con:
+            yield con
+    finally:
+        con.close()
+
+
+def load_layouts(con, confirmed_only=False):
+    rows = con.execute(
+        "SELECT y.*, (SELECT COUNT(*) FROM laps l WHERE l.layout_id = y.id AND l.closed = 1 AND l.on_track = 1) AS n "
+        "FROM layouts y ORDER BY y.id").fetchall()
+    return [Layout(r["id"], r["name"], r["distance"], json.loads(r["points"]), r["n"]) for r in rows
+            if not confirmed_only or r["n"] >= MIN_LAYOUT_LAPS or r["name"]]
+
+
+def summarize(data):
+    """記録の全サンプルから、索引の 1 行分を作る。"""
+    path = PathBuilder()
+    on = 0
+    for s in data:
+        if not isinstance(s, dict):
+            continue
+        path.add(s.get("position_x"), s.get("position_z"))
+        flags = s.get("flags")
+        on += not isinstance(flags, dict) or bool(flags.get("car_on_track", True))
+    pts = path.points
+    closed = (path.distance >= MIN_LAP_M and path.jumps == 0 and
+              math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= CLOSED_M)
+    return {"samples": len(data), "laptime_ms": lapstore.lap_duration_ms(data), "distance": path.distance,
+            "closed": closed, "on_track": on >= 0.5 * len(data), "points": pts}
+
+
+def add_lap(con, stem, summary):
+    """1 本を索引へ足し、レイアウトを決める。どれにも合わない完全な 1 周は、新しいレイアウトにする。"""
+    m = lapstore.LAP_FILE_RE.match(stem + ".json")
+    pts = summary["points"]
+    lay = match_path(pts, summary["distance"], summary["closed"], load_layouts(con))
+    layout_id = lay.id if lay else None
+    if lay is None and summary["closed"] and summary["on_track"] and int(m.group(8)) >= 1:
+        cur = con.execute("INSERT INTO layouts(distance, points) VALUES (?, ?)",
+                          (summary["distance"], _dump_points(pts)))
+        layout_id = cur.lastrowid
+    con.execute("INSERT OR REPLACE INTO laps VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+                (stem, int(m.group(7)), int(m.group(8)), summary["samples"], summary["laptime_ms"],
+                 summary["distance"], int(summary["closed"]), int(summary["on_track"]), layout_id, _dump_points(pts)))
+    return layout_id
+
+
+def _dump_points(pts):
+    return json.dumps([[round(x, 1), round(z, 1)] for x, z in pts], separators=(",", ":"))
+
+
+def rematch_open(con):
+    """レイアウトが決まっていない記録(グリッドからの 1 周目・途中でやめた周回)を、今のレイアウトで判定し直す。
+    軌跡は索引にあるので、記録は読まない。"""
+    layouts = load_layouts(con, confirmed_only=True)
+    n = 0
+    for r in con.execute("SELECT stem, distance, closed, points FROM laps WHERE layout_id IS NULL AND error IS NULL").fetchall():
+        lay = match_path(json.loads(r["points"]), r["distance"], bool(r["closed"]), layouts)
+        if lay:
+            con.execute("UPDATE laps SET layout_id = ? WHERE stem = ?", (lay.id, r["stem"]))
+            n += 1
+    return n
+
+
+def update_index(data_dir, rebuild=False, log=lambda msg: None):
+    """索引に無い記録を足し、無くなった記録を外す。@return (足した数, 外した数)"""
+    with open(os.path.join(data_dir, LOCK_NAME), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)        # 同時に走る 2 つが、同じコースを別々に登録しないように
+        files = {}
+        for name in sorted(os.listdir(data_dir)):
+            if lapstore.LAP_FILE_RE.match(name):
+                files.setdefault(lapstore.lap_stem(name), name)
+        with connect(data_dir) as con:
+            if rebuild:
+                con.execute("DELETE FROM laps")
+            known = {r["stem"] for r in con.execute("SELECT stem FROM laps")}
+            gone = known - files.keys()
+            con.executemany("DELETE FROM laps WHERE stem = ?", [(s,) for s in gone])
+        todo = [s for s in sorted(files) if s not in known]
+        for i, stem in enumerate(todo, 1):
+            try:
+                summary = summarize(lapstore.read_lap(os.path.join(data_dir, files[stem])))
+            except FileNotFoundError:
+                continue                          # 走査の後でローテーションに移された
+            except Exception as e:                # noqa: BLE001  壊れた記録 1 本で全体を止めない
+                with connect(data_dir) as con:
+                    con.execute("INSERT OR REPLACE INTO laps(stem, error) VALUES (?, ?)", (stem, str(e)[:200]))
+                log("skip %s: %s" % (stem, e))
+                continue
+            with connect(data_dir) as con:
+                add_lap(con, stem, summary)
+            if i % 100 == 0:
+                log("indexed %d/%d" % (i, len(todo)))
+        if todo:
+            with connect(data_dir) as con:
+                rematch_open(con)
+        return len(todo), len(gone)
+
+
+def lap_rows(data_dir):
+    """一覧・詳細の API が使う、stem -> 要約。索引が無ければ空。"""
+    if not os.path.exists(os.path.join(data_dir, INDEX_NAME)):
+        return {}
+    with connect(data_dir) as con:
+        names = {lay.id: lay for lay in load_layouts(con, confirmed_only=True)}
+        out = {}
+        for r in con.execute("SELECT stem, laptime_ms, distance, closed, on_track, layout_id FROM laps WHERE error IS NULL"):
+            lay = names.get(r["layout_id"])
+            out[r["stem"]] = {"laptime_ms": r["laptime_ms"], "distance_m": round(r["distance"] or 0, 1),
+                              "complete": bool(r["closed"]), "on_track": bool(r["on_track"]),
+                              "course": lay.as_course() if lay else None}
+        return out
+
+
+def rename_layout(data_dir, layout_id, name):
+    """@return 見つかって変更したら True"""
+    with connect(data_dir) as con:
+        return con.execute("UPDATE layouts SET name = ? WHERE id = ?", (name, layout_id)).rowcount == 1
+
+
+def best_stems(data_dir, per_group):
+    """車種 × レイアウトごとに、速い順で per_group 本の完全な周回(ローテーションから守る対象)。"""
+    if per_group <= 0 or not os.path.exists(os.path.join(data_dir, INDEX_NAME)):
+        return set()
+    seen, keep = {}, set()
+    with connect(data_dir) as con:
+        for r in con.execute("SELECT stem, car_id, layout_id FROM laps WHERE closed = 1 AND on_track = 1 "
+                             "AND layout_id IS NOT NULL AND laptime_ms > 0 ORDER BY laptime_ms, stem"):
+            k = (r["car_id"], r["layout_id"])
+            if seen.get(k, 0) < per_group:
+                seen[k] = seen.get(k, 0) + 1
+                keep.add(r["stem"])
+    return keep
+
+
+def main():
+    ap = argparse.ArgumentParser(description="周回の索引を更新する")
+    ap.add_argument("--data-dir", default="gt7data")
+    ap.add_argument("--rebuild", action="store_true", help="laps を作り直す(レイアウトの名前は残す)")
+    args = ap.parse_args()
+    os.nice(10)               # 走行中の受信・配信を優先する
+    added, gone = update_index(args.data_dir, args.rebuild, log=lambda m: print(m, flush=True))
+    print("added=%d removed=%d" % (added, gone))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

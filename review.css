@@ -382,3 +382,9 @@ body.review-mode #review-root {
         max-height: calc(100vh - 24px);
     }
 }
+
+/* 名前を付けられるコース(走行軌跡から見つけたレイアウト) */
+.review-course-editable {
+    cursor: pointer;
+    text-decoration: underline dotted;
+}

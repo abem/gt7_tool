@@ -1304,6 +1304,59 @@ function reviewRenderOverlayLegend(items) {
 }
 
 /**
+ * サマリのコース名をクリックして、走行軌跡から見つけたレイアウト(layout_N)に名前を付けられるようにする。
+ * 旧来のコース名(索引に無い記録)には付けられない。
+ */
+function reviewBindCourseRename(el, course) {
+    const m = course && /^layout_(\d+)$/.exec(course.id || '');
+    el.classList.toggle('review-course-editable', !!m);
+    if (!m) {
+        el.onclick = el.onkeydown = null;
+        ['role', 'tabindex', 'title'].forEach(function(a) { el.removeAttribute(a); });
+        return;
+    }
+    el.setAttribute('role', 'button');
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('title', 'クリックしてコース名を付ける');
+    el.onclick = function() { reviewRenameCourse(m[1], course); };
+    el.onkeydown = function(ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            el.onclick();
+        }
+    };
+}
+
+async function reviewRenameCourse(layoutId, course) {
+    const name = window.prompt('コース名(空にすると既定の名前に戻ります)', course.name_ja || '');
+    if (name === null) {
+        return;
+    }
+    try {
+        const res = await fetch('/api/layouts/' + layoutId, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: name })
+        });
+        if (!res.ok) {
+            throw new Error((await res.json()).error || 'HTTP ' + res.status);
+        }
+        const list = (await (await fetch('/api/layouts')).json()).layouts;
+        const hit = list.filter(function(l) { return String(l.id) === layoutId; })[0];
+        const shown = hit ? hit.display_name : name;
+        Object.keys(reviewState.detailCache).forEach(function(file) {
+            const c = reviewState.detailCache[file].meta.course;
+            if (c && c.id === course.id) {
+                c.name_ja = c.name_en = shown;
+            }
+        });
+        reviewUpdateComparison();
+    } catch (err) {
+        window.alert('コース名を変更できません: ' + err.message);
+    }
+}
+
+/**
  * 選択(A/B)の変化に応じて詳細取得→サマリ・チャートを更新する。
  * 取得は非同期のため、更新途中に選択が変わった場合は古い結果を破棄する
  * (compareToken による世代ガード)。
@@ -1337,6 +1390,7 @@ function reviewUpdateComparison() {
             els.sumDelta.textContent = 'Δ: --';
         }
         if (els.sumCourse) {
+            reviewBindCourseRename(els.sumCourse, null);
             els.sumCourse.textContent = 'コース: --';
         }
         reviewRenderOverlayLegend([]);
@@ -1379,6 +1433,7 @@ function reviewUpdateComparison() {
             const course = (a && a.meta.course) || (b && b.meta.course);
             els.sumCourse.textContent = 'コース: ' +
                 (course ? (course.name_ja || course.name_en || course.id || '--') : '--');
+            reviewBindCourseRename(els.sumCourse, course);
         }
 
         const ovs = reviewResolveOverlays(a, b, overlayFiles, triple[2]);

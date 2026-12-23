@@ -116,6 +116,9 @@
             if (laps[i].size_bytes > MAX_FILE_BYTES) {
                 continue;         // 巨大な記録は飛ばす
             }
+            if (!gtLapMayMatchCourse(laps[i], courseId)) {
+                continue;         // 索引で別コース・途中までの走行と分かっている記録は、読み込まない
+            }
             tried++;
             let body = null;
             try {

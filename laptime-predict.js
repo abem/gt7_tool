@@ -210,7 +210,9 @@ async function lpFetchReferenceDistance(courseId, carId) {
             return null;
         }
         const listData = await listResp.json();
-        const candidates = lpOrderReferenceCandidates(listData.laps || []);
+        const candidates = lpOrderReferenceCandidates((listData.laps || []).filter(function(l) {
+            return gtLapMayMatchCourse(l, courseId);
+        }));
         const dists = [];
         for (const cand of candidates) {
             if (dists.length >= LP_REFERENCE_SAMPLE_COUNT) {

@@ -131,6 +131,7 @@ class GT7TelemetryClient:
         # デバッグ/観測用に残しており、送信経路の健全性確認等で参照する用途。
         self.last_heartbeat = 0.0
         self.packets_received = 0
+        self._waiting_logged = False
         self.last_recv_ts = None   # receive() が返したパケットの受信時刻(time.time()。#602)
 
         # 非同期受信キュー。connect() 時にイベントループが確定してから生成する。
@@ -177,8 +178,10 @@ class GT7TelemetryClient:
         try:
             self._transport.sendto(self.heartbeat_type, (self.ip, self.send_port))
             self.last_heartbeat = time.monotonic()
-            if self.packets_received == 0:
+            if not self._waiting_logged:
+                # PS5 が動いていない間は 10 秒ごとに送り続けるので、最初の 1 回だけ出す
                 logger.info(f"Heartbeat sent to {self.ip}:{self.send_port} - waiting for data...")
+                self._waiting_logged = True
             else:
                 logger.debug(f"Heartbeat sent. {self.packets_received} packets received so far")
         except Exception as e:

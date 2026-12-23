@@ -42,7 +42,8 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from lapstore import LAP_FILE_RE, FEATURE_COLUMNS
+import lapindex
+from lapstore import LAP_FILE_RE, FEATURE_COLUMNS, PaceModel, lap_stem, read_lap
 
 # review-view.js/telemetry-analysis.js/replay-mode.jsと同じ閾値(precedent踏襲)。
 # 1フレーム弦長がこれ超は瞬間移動(pit/respawn)とみなし距離加算をスキップする。
@@ -203,11 +204,18 @@ def build_dataset(log_dir):
     # (=タイムスタンプ)昇順のため、最も古いファイルが採用される。
     seen_laptime_keys = set()
 
+    # 索引があれば、走行軌跡で決めたレイアウトをコースとして使い、完全な 1 周だけを学習に使う。
+    # 記録に書かれた旧来のコース名は開始位置だけで決めたもので、別のコースが同じ名前になっている
+    index = lapindex.lap_rows(log_dir)
+
     for fn, path in _iter_lap_files(log_dir):
         total_files += 1
+        row = index.get(lap_stem(fn))
+        if index and not (row and row["course"] and row["complete"] and row["on_track"]):
+            skipped["not_a_complete_lap"] += 1
+            continue
         try:
-            with open(path) as f:
-                data = json.load(f)
+            data = read_lap(path)
         except Exception:
             skipped["parse_error"] += 1
             continue
@@ -220,6 +228,8 @@ def build_dataset(log_dir):
 
         course = first.get("course")
         course_id = course.get("id") if isinstance(course, dict) else None
+        if row:
+            course_id = row["course"]["id"]
         if not course_id or course_id == "unknown":
             skipped["unknown_course"] += 1
             continue
@@ -296,8 +306,8 @@ def _time_ordered_split(df):
 
 
 def train_and_evaluate_group(df_group):
-    """1つのコース×車種グループについて、Ridge/RandomForestを比較しMAE/RMSEの
-    良い方を採用する。"""
+    """1つのコース×車種グループについて、Ridge/RandomForest/単純な基準(PaceModel)を比較し、
+    MAEの最も小さいものを採用する。"""
     n_laps = df_group["file"].nunique()
     train_df, test_df = _time_ordered_split(df_group)
 
@@ -311,6 +321,8 @@ def train_and_evaluate_group(df_group):
         "random_forest": RandomForestRegressor(
             n_estimators=200, max_depth=4, min_samples_leaf=2, random_state=42
         ),
+        # 基準: 「ここまでの時間 + いつもの残り時間」。これに勝てないモデルは使う意味が無い
+        "pace": PaceModel(),
     }
 
     best = None

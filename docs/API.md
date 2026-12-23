@@ -171,7 +171,14 @@ ws.onmessage = (event) => {
 }
 ```
 
-不正な `date` 形式は 400 を返します。
+不正な `date` 形式は 400 を返します。`size_bytes` は展開後の大きさ、`disk_bytes` はディスク上の大きさです。
+
+周回の索引（`lapindex.py`）にある記録には、次の項目も付きます: `course_id`（`layout_N`。未判定は null）、`laptime_ms`（近似）、`distance_m`、`complete`（始点に戻った完全な 1 周か）、`on_track`（false はリプレイ等）。
+
+#### レイアウト `/api/layouts`
+
+- `GET /api/layouts`: 走行軌跡から見つけたレイアウトの一覧（`id` / `course_id` / `name` / `display_name` / `distance_m` / `laps`）。
+- `POST /api/layouts/{id}`: `{"name": "..."}` で名前を付ける（60 文字まで。空文字で既定の名前に戻す）。別サイトからの要求は 403、無い id は 404。
 
 ### 4. ラップインポート `/api/laps/import`
 
@@ -320,6 +327,7 @@ ws.onmessage = (event) => {
 docker compose run --rm --no-deps \
   -v "$PWD/train_laptime_model.py:/app/train_laptime_model.py:ro" \
   -v "$PWD/lapstore.py:/app/lapstore.py:ro" \
+  -v "$PWD/lapindex.py:/app/lapindex.py:ro" \
   gt7_tool python train_laptime_model.py
 ```
 
@@ -557,6 +565,8 @@ asyncio.run(main())
 
 ### CourseEstimatorクラス
 
+> サーバーはこのクラスを使っていません（2026-12-23〜。コースは `lapindex.py` が走行軌跡で判定します）。
+
 **ファイル:** `decoder.py`
 
 位置座標からコースを推定するクラスです。
@@ -601,17 +611,22 @@ iv = iv2.to_bytes(4, 'little') + iv1.to_bytes(4, 'little')
     "ssl_cert": "ssl/server-cert.pem",
     "ssl_key": "ssl/server-key.pem",
     "recording_enabled": true,
+    "recording_gzip": true,
+    "recording_off_track": false,
     "telemetry_accept_any_source": false,
     "data_retention": {
         "enabled": true,
         "max_total_gb": 20,
         "max_age_days": 180,
+        "keep_best_laps": 3,
         "trash_days": 14
     }
 }
 ```
 
 - `recording_enabled`: `false` にすると受信・ライブ表示は継続したまま `gt7data/` へのファイル保存のみ停止する（反映には再ビルドが必要）。
+- `recording_gzip`: 既定 `true`。記録を `.json.gz` で保存する。`recording_off_track`: 既定 `false`。`true` にするとリプレイ等も記録する（どちらも反映には再ビルドが必要）。
+- `data_retention.keep_best_laps`: 車種×レイアウトごとに、速い順で自動削除から守る本数（既定 3、0 で無効）。
 - `telemetry_accept_any_source`: 既定 `false`。`false` のとき `ps5_ip` 以外の送信元からの UDP は受け付けない（#641。拒否は 1 分に 1 回 `Telemetry from unexpected source ... rejected` と記録）。別のホストから記録を流し込むときだけ `true` にする（反映には再ビルドが必要）。
 - `data_retention`: `scripts/gt7data_rotate.py` の保存ポリシー設定。ソースコードの既定値は安全側の `enabled: false`（`--apply` を拒否）だが、上記は**本ツールの現在の運用設定値**（`enabled: true`。cronで週1回自動実行中）。詳細は [README の「記録データの保存ポリシー」](../README.md#記録データの保存ポリシーローテーション)を参照。
 

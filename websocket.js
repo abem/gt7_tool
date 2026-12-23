@@ -448,6 +448,10 @@ function updatePositionText(data) {
         // ラップタイム予測(#434 P5 Stage3)用にcourse.idもdata属性として保持する。
         // 新規の受信経路ではなく、この既存ブロック(要素がある時のみ動作)への追加。
         elements.courseName.dataset.courseId = data.course.id;
+    } else if (elements.courseName && data.course && data.course.id === 'unknown') {
+        // 走行軌跡で判定している間は、前のコースの過去ベスト・予測を使わない
+        elements.courseName.textContent = '';
+        elements.courseName.dataset.courseId = '';
     }
 }
 
