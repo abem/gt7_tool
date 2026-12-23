@@ -3,6 +3,7 @@
 
 既定は対象の表示だけ。--apply で圧縮する。元のファイルは、圧縮したものを読み戻して中身が同じだと
 確かめてから消す。更新時刻と所有者は引き継ぐ。途中で止めても、残りは次の実行で続けられる。
+.json と .json.gz の両方が残っていたら中身を比べ、同じなら .json を消す。違えば両方を残して報告する。
 
     python3 scripts/compress_laps.py                 # 対象と大きさ
     sudo python3 scripts/compress_laps.py --apply    # 記録は root 所有なので sudo が要る
@@ -12,6 +13,7 @@ import gzip
 import os
 import sys
 import time
+import zlib
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
@@ -26,8 +28,16 @@ def compress_one(path):
     with open(path, "rb") as f:
         raw = f.read()
     out, tmp = path + ".gz", path + ".gz.tmp"
-    if os.path.exists(out):
-        raise FileExistsError(out)
+    if os.path.exists(out):     # 前の実行が、圧縮した後、元を消す前に止まった
+        try:
+            with gzip.open(out, "rb") as f:
+                same = f.read() == raw
+        except (EOFError, zlib.error, gzip.BadGzipFile) as e:
+            raise ValueError("%s が壊れています(両方を残します): %s" % (out, e)) from e
+        if not same:
+            raise ValueError("%s と中身が違います(両方を残します)" % out)
+        os.remove(path)
+        return os.path.getsize(out)
     with open(tmp, "wb") as f:
         f.write(gzip.compress(raw, 1))
         f.flush()

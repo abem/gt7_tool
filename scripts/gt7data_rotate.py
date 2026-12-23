@@ -18,6 +18,8 @@ gt7data/ のラップ記録を「期間・容量上限」でローテーショ�
      (ベストラップ等の手動ピン留め)。
      加えて、車種×コースごとの速い順 keep_best_laps 本(既定 3)を自動で守る(索引 lapindex.py を使う)。
      索引を更新できないときは、ベストを消さないよう --apply を拒否する(exit 2 → ラッパーが通知)。
+     索引が読めていない記録(壊れ・I/O エラー・大きすぎる)も、ベストかどうか分からないので対象にしない。
+     どれも、.json / .json.gz を除いた名前で照合する(圧縮しても保護が続く)。
   5. 50%セーフティ: 対象が候補総数の50%を超える場合は誤設定とみなし中断する。
   6. 命名一致のみ: main.py の保存命名(LAP_FILE_RE)に完全一致するファイルだけを
      扱う。変則名・BU・他ファイルには一切触れない。
@@ -112,12 +114,11 @@ def load_keep_list(data_dir):
 
 
 def protected_names(data_dir, retention):
-    """対象から外すファイル名: .rotate_keep に書かれたものと、車種×コースごとのベスト周回。"""
-    keep = load_keep_list(data_dir)
-    best = lapindex.best_stems(data_dir, int(retention.get("keep_best_laps", DEFAULTS["keep_best_laps"])))
-    if best:
-        keep.update(n for n in os.listdir(data_dir) if LAP_FILE_RE.match(n) and lapstore.lap_stem(n) in best)
-    return keep
+    """対象から外すファイル名: .rotate_keep に書かれたもの、車種×コースごとのベスト周回、読めていない記録。"""
+    stems = {lapstore.lap_stem(n) for n in load_keep_list(data_dir)}
+    stems |= lapindex.best_stems(data_dir, int(retention.get("keep_best_laps", DEFAULTS["keep_best_laps"])))
+    stems |= lapindex.unreadable(data_dir).keys()
+    return {n for n in os.listdir(data_dir) if LAP_FILE_RE.match(n) and lapstore.lap_stem(n) in stems}
 
 
 def scan_candidates(data_dir):
@@ -234,9 +235,14 @@ def main():
             added, gone = lapindex.update_index(data_dir, log=logging.info)
             logging.info(f"lap index: added={added} removed={gone}")
         keep = protected_names(data_dir, retention)
+        unreadable = lapindex.unreadable(data_dir)
     except Exception as e:      # noqa: BLE001  ベストが分からないまま消さない
         logging.error(f"REFUSED: 周回の索引を使えないため、ベスト周回を保護できません: {e}")
         return 2
+    if unreadable:
+        logging.warning(f"読み取れない記録 {len(unreadable)} 件は、退避の対象から外します")
+        for stem, reason in sorted(unreadable.items()):
+            logging.warning(f"  UNREADABLE: {stem}: {reason}")
     candidates, skipped = scan_candidates(data_dir)
     targets, kept = select_targets(candidates, keep, retention, now)
 

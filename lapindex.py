@@ -21,6 +21,7 @@ import json
 import math
 import os
 import sqlite3
+import struct
 import sys
 
 import lapstore
@@ -39,6 +40,10 @@ MIN_LAP_M = 1000.0
 JUMP_M = 120.0              # 1 サンプルでこれを超える移動は瞬間移動(他のモジュールと同じ)
 LIVE_MIN_POINTS = 25        # ライブで判定を始める点の数(約 500m)
 MIN_LAYOUT_LAPS = 2         # この周回数が揃うまで、レイアウトを確定として扱わない(コースカット等の 1 回きりを出さない)
+# これより大きい記録(展開後)は読まない。解析には大きさの約 3 倍のメモリが要る(実測 300MB で 880MB)。
+# 今の形式の最大(30 分 = 108,000 サンプル × 約 2.9KB ≒ 320MB)は通し、コンテナの上限(4GB)には収める
+MAX_RECORD_BYTES = 512 * 1024 * 1024
+MAX_PARSE_ATTEMPTS = 3      # 中身が壊れている記録を読み直す回数(ファイルが書き換われば、数え直す)
 
 
 # ---------------------------------------------------------------- 軌跡
@@ -220,6 +225,7 @@ CREATE TABLE IF NOT EXISTS laps (
   stem TEXT PRIMARY KEY, car_id INTEGER, lap_number INTEGER, samples INTEGER, laptime_ms INTEGER,
   distance REAL, closed INTEGER, on_track INTEGER, layout_id INTEGER, points TEXT, error TEXT);
 CREATE INDEX IF NOT EXISTS laps_layout ON laps(layout_id);
+CREATE TABLE IF NOT EXISTS failures (stem TEXT PRIMARY KEY, attempts INTEGER, size INTEGER, mtime_ns INTEGER);
 """
 
 
@@ -294,8 +300,27 @@ def rematch_open(con):
     return n
 
 
+def record_size(path):
+    """記録の展開後の大きさを、読み込まずに調べる(gzip は末尾 4 バイト)。"""
+    size = os.path.getsize(path)
+    if not path.endswith(".gz") or size < 18:
+        return size
+    with open(path, "rb") as f:
+        f.seek(-4, os.SEEK_END)
+        return max(size, struct.unpack("<I", f.read(4))[0])
+
+
+def _add_failure(con, stem, reason, attempts, st):
+    """読めなかった記録を残す。error の行がある記録は、ローテーションの対象にしない(unreadable)。"""
+    con.execute("INSERT OR REPLACE INTO laps(stem, error) VALUES (?, ?)", (stem, reason[:200]))
+    con.execute("INSERT OR REPLACE INTO failures VALUES (?,?,?,?)",
+                (stem, attempts, st and st.st_size, st and st.st_mtime_ns))
+
+
 def update_index(data_dir, rebuild=False, log=lambda msg: None):
-    """索引に無い記録を足し、無くなった記録を外す。@return (足した数, 外した数)"""
+    """索引に無い記録を足し、読めなかった記録を読み直し、無くなった記録を外す。
+    I/O エラーとメモリ不足は毎回、中身の壊れは MAX_PARSE_ATTEMPTS 回まで読み直す。
+    @return (足した数, 外した数)"""
     with open(os.path.join(data_dir, LOCK_NAME), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)        # 同時に走る 2 つが、同じコースを別々に登録しないように
         files = {}
@@ -305,28 +330,64 @@ def update_index(data_dir, rebuild=False, log=lambda msg: None):
         with connect(data_dir) as con:
             if rebuild:
                 con.execute("DELETE FROM laps")
+                con.execute("DELETE FROM failures")
             known = {r["stem"] for r in con.execute("SELECT stem FROM laps")}
             gone = known - files.keys()
             con.executemany("DELETE FROM laps WHERE stem = ?", [(s,) for s in gone])
-        todo = [s for s in sorted(files) if s not in known]
+            con.executemany("DELETE FROM failures WHERE stem = ?", [(s,) for s in gone])
+            failed = {r["stem"]: r for r in con.execute(
+                "SELECT l.stem, f.attempts, f.size, f.mtime_ns FROM laps l LEFT JOIN failures f ON f.stem = l.stem "
+                "WHERE l.error IS NOT NULL")}
+        new = [s for s in sorted(files) if s not in known]
+        todo = new + sorted(failed.keys() & files.keys())
+        added = len(new)
+        indexed = False
         for i, stem in enumerate(todo, 1):
+            path = os.path.join(data_dir, files[stem])
+            prev = failed.get(stem)
+            st, attempts = None, 0
             try:
-                summary = summarize(lapstore.read_lap(os.path.join(data_dir, files[stem])))
+                st = os.stat(path)
+                if prev and (prev["size"], prev["mtime_ns"]) == (st.st_size, st.st_mtime_ns):
+                    attempts = prev["attempts"]
+                if attempts >= MAX_PARSE_ATTEMPTS:
+                    continue
+                size = record_size(path)
+                if size > MAX_RECORD_BYTES:       # 大きさを調べるだけなので、毎回見直してよい
+                    reason = "大きさが上限を超える: %dMB > %dMB" % (size >> 20, MAX_RECORD_BYTES >> 20)
+                    summary = None
+                    attempts = 0
+                else:
+                    summary = summarize(lapstore.read_lap(path))
             except FileNotFoundError:
                 continue                          # 走査の後でローテーションに移された
+            except (OSError, MemoryError) as e:   # 環境の失敗は、次の更新で読み直す
+                summary, reason, attempts = None, "%s: %s" % (type(e).__name__, e), 0
             except Exception as e:                # noqa: BLE001  壊れた記録 1 本で全体を止めない
-                with connect(data_dir) as con:
-                    con.execute("INSERT OR REPLACE INTO laps(stem, error) VALUES (?, ?)", (stem, str(e)[:200]))
-                log("skip %s: %s" % (stem, e))
-                continue
+                summary, reason, attempts = None, "%s: %s" % (type(e).__name__, e), attempts + 1
             with connect(data_dir) as con:
+                if summary is None:
+                    _add_failure(con, stem, reason, attempts, st)
+                    log("skip %s: %s" % (stem, reason))
+                    continue
                 add_lap(con, stem, summary)
+                con.execute("DELETE FROM failures WHERE stem = ?", (stem,))
+            indexed = True
+            added += prev is not None
             if i % 100 == 0:
                 log("indexed %d/%d" % (i, len(todo)))
-        if todo:
+        if indexed:
             with connect(data_dir) as con:
                 rematch_open(con)
-        return len(todo), len(gone)
+        return added, len(gone)
+
+
+def unreadable(data_dir):
+    """読めていない記録(ベストかどうか分からない): stem -> 理由。索引が無ければ空。"""
+    if not os.path.exists(os.path.join(data_dir, INDEX_NAME)):
+        return {}
+    with connect(data_dir) as con:
+        return {r["stem"]: r["error"] for r in con.execute("SELECT stem, error FROM laps WHERE error IS NOT NULL")}
 
 
 def lap_rows(data_dir):

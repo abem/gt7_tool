@@ -15,6 +15,8 @@ openclawゲートウェイまで巻き添えでクラッシュした。
   - EMERGENCY_PCT (90%): アラートを即時発報 + gt7dataの新規対象を
     trashへ退避(50%セーフティは当日の手動対応と同じ手法でバッチ分割して
     回避。ただし物理削除はしない=14日猶予は維持)。
+    退避の前に周回の索引を更新する。索引を使えないときはベスト周回を保護できないので、
+    退避せず critical で通知する。
     非期限切れtrashの早期物理削除は本スクリプトでは行わない
     (本家スクリプトの「上書きフラグを意図的に設けない」設計意図を尊重し、
     最終判断は常に人に委ねる)。
@@ -55,7 +57,7 @@ STATE_FILE = os.path.join(LOG_DIR, "disk_guard_state.json")
 WARN_PCT = 85
 EMERGENCY_PCT = 90
 BATCH = 1200
-COOLDOWN_HOURS = {"warn": 12, "emergency": 3, "stale": 24}
+COOLDOWN_HOURS = {"warn": 12, "emergency": 3, "failed": 3, "stale": 24}
 
 # 週次ジョブ: ログ名の接頭辞 → 説明(通知文に使う)。ログ名は <接頭辞>_YYYYMMDD_HHMMSS.log
 WEEKLY_STALE_DAYS = 8
@@ -103,15 +105,26 @@ def mark_alerted(state, level):
     save_state(state)
 
 
+class IndexUnusable(Exception):
+    """周回の索引を使えない(ベスト周回がどれか分からない)。"""
+
+
 def emergency_stage_to_trash(retention):
     """新規対象をtrashへ退避する(物理削除はしない)。50%セーフティの
     バッチ回避手法は2026-09-15の手動対応(staged_rotate.py)と同一。"""
     now = datetime.now()
+    try:
+        R.lapindex.update_index(DATA_DIR, log=print)
+        keep = R.protected_names(DATA_DIR, retention)
+        unreadable = R.lapindex.unreadable(DATA_DIR)
+    except Exception as e:
+        raise IndexUnusable(f"{type(e).__name__}: {e}") from e
+    if unreadable:
+        print(f"disk_guard: 読み取れない記録 {len(unreadable)} 件は、退避の対象から外します")
     dest = os.path.join(TRASH_DIR, now.strftime("%Y%m%d"))
     os.makedirs(dest, exist_ok=True)
     moved_total = 0
     for _ in range(20):  # 暴走防止の上限(candidates全件を回るには十分な回数)
-        keep = R.protected_names(DATA_DIR, retention)
         candidates, _ = R.scan_candidates(DATA_DIR)
         targets, _ = R.select_targets(candidates, keep, retention, now)
         if not targets:
@@ -231,17 +244,28 @@ def main():
 
     # EMERGENCY_PCT 以上
     # 退避は gt7data が載るFSが緊急水準のときだけ(「/」だけが高い場合は空き容量が増えない)
-    moved = 0
+    moved, problem = 0, None
     data_is_hot = data_pct >= EMERGENCY_PCT
     if (data_is_hot and retention and retention.get("enabled")
             and os.access(DATA_DIR, os.W_OK)):
-        moved = emergency_stage_to_trash(retention)
+        try:
+            moved = emergency_stage_to_trash(retention)
+        except IndexUnusable as e:
+            problem = f"周回の索引を使えずベスト周回を保護できないため、gt7data は退避していません({e})。"
+        except Exception as e:      # noqa: BLE001  失敗しても通知はする
+            problem = f"gt7data の退避が途中で失敗しました({type(e).__name__}: {e})。"
+        if problem:
+            print(f"disk_guard: {problem}")
     pct_after, free_after = disk_pct(hot)
     print(f"emergency: moved {moved} files to trash; "
           f"disk {hot} now {pct_after:.1f}% (free {free_after:.1f}GB)")
 
-    if should_alert(state, "emergency"):
-        if data_is_hot:
+    # 退避できなかった通知は、直前の通常の緊急通知のクールダウンに隠されないようにする
+    level = "failed" if problem else "emergency"
+    if should_alert(state, level):
+        if problem:
+            detail = problem + "至急確認してください。"
+        elif data_is_hot:
             detail = (f"gt7data新規対象{moved}件をtrashへ退避しましたが、"
                       f"trashはディスク上に残るため空き容量はまだ増えていません"
                       f"(現在{pct_after:.1f}%/空き{free_after:.1f}GB)。"
@@ -254,7 +278,7 @@ def main():
             f"{hot} が{pct:.1f}%使用(空き{free_gb:.1f}GB)。{detail}",
             urgency="critical",
         )
-        mark_alerted(state, "emergency")
+        mark_alerted(state, level)
     return 0
 
 
