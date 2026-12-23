@@ -169,7 +169,7 @@ def emergency(tmp_path, d, monkeypatch):
         monkeypatch.setattr(guard, name, value)
     monkeypatch.setattr(guard, "disk_pct", lambda p: (95.0, 1.0))
     monkeypatch.setattr(guard, "data_disk", lambda: (95.0, 1.0, False))
-    monkeypatch.setattr(guard, "alert", lambda *a, **k: alerts.append((a, k)))
+    monkeypatch.setattr(guard, "alert", lambda *a, **k: not alerts.append((a, k)))
 
     def run():
         assert guard.main() == 0
@@ -240,7 +240,7 @@ def alerts(monkeypatch):
     sys.path.insert(0, SCRIPTS)
     import alert_notify
     sent = []
-    monkeypatch.setattr(alert_notify, "alert", lambda *a, **k: sent.append((a, k)))
+    monkeypatch.setattr(alert_notify, "alert", lambda *a, **k: not sent.append((a, k)))
     return sent
 
 
@@ -289,3 +289,37 @@ def test_emergency_alert_is_not_blocked_by_the_index_lock(d, emergency, monkeypa
         holder.close()
     assert left == names
     assert len(sent) == 1 and sent[0][1]["urgency"] == "critical" and "退避していません" in sent[0][0][1]
+
+
+# ---------------------------------------------------------------- 通知が届かなかったとき
+
+@pytest.mark.parametrize("file_ok,desktop,delivered", [
+    (True, 1, True), (False, 0, True), (False, 1, False), (False, OSError("no runuser"), False)])
+def test_alert_reports_whether_it_was_delivered(tmp_path, monkeypatch, file_ok, desktop, delivered):
+    import subprocess
+    import types
+    import alert_notify
+
+    def run(cmd, **k):
+        if cmd[0] == "runuser" and isinstance(desktop, Exception):
+            raise desktop
+        return subprocess.CompletedProcess(cmd, desktop if cmd[0] == "runuser" else 0)
+    monkeypatch.setattr(alert_notify, "ALERT_FILE", str(tmp_path / ("a" if file_ok else "missing/a")))
+    monkeypatch.setattr(alert_notify, "subprocess", types.SimpleNamespace(run=run))
+    assert alert_notify.alert("t", "b") is delivered
+
+
+def test_undelivered_unreadable_notice_is_sent_again(d, tmp_path):
+    name = write(d, 1, lap(ring(400, 300)))
+    sent, delivered = [], [False]
+
+    def send(*a, **k):
+        sent.append(a)
+        return delivered[0]
+    for _ in range(2):                                   # 届かない間は、毎回送り直す
+        rotate.notify_unreadable(str(d), {name: "x"}, str(tmp_path / "l"), send=send)
+    assert len(sent) == 2
+    delivered[0] = True
+    for _ in range(2):                                   # 届いたら、同じ記録は送らない
+        rotate.notify_unreadable(str(d), {name: "x"}, str(tmp_path / "l"), send=send)
+    assert len(sent) == 3

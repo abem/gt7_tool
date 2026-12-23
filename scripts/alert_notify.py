@@ -20,20 +20,25 @@ ABEM_DBUS = "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
 
 
 def alert(title, body, urgency="critical"):
+    """@return どちらか一方の経路で届けられたら True"""
+    delivered = False
     line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {title}: {body}\n"
     try:
         with open(ALERT_FILE, "a") as f:
             f.write(line)
+        delivered = True
         subprocess.run(["chown", "abem:abem", ALERT_FILE], check=False)
     except Exception as e:
         print(f"alert_notify: failed to write {ALERT_FILE}: {e}")
 
     try:
-        subprocess.run(
+        sent = subprocess.run(
             ["runuser", "-u", "abem", "--",
              "env", ABEM_DISPLAY, ABEM_DBUS,
              "notify-send", "-u", urgency, title, body],
             timeout=10, check=False,
         )
+        delivered = delivered or sent.returncode == 0
     except Exception as e:
         print(f"alert_notify: notify-send failed: {e}")
+    return delivered

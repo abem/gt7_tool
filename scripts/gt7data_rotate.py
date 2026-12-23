@@ -152,11 +152,14 @@ def notify_unreadable(data_dir, files, log_dir, send=None):
             if send is None:
                 import alert_notify         # このスクリプトと同じフォルダ
                 send = alert_notify.alert
-            send(
+            delivered = send(
                 "gt7data: 読み取れない記録があります",
                 f"読み取れない記録 {len(files)} 件、合計 {size / 1e9:.2f}GB。自動では退避も削除もせず、"
                 f"容量の上限の計算にも入れません。rotate のログ(UNREADABLE)を見て、要らなければ消してください。",
                 urgency="normal")
+            if not delivered:           # 状態を残さず、次の実行でもう一度通知する
+                logging.warning("読み取れない記録の通知を届けられませんでした(次回また通知します)")
+                return
         os.makedirs(log_dir, exist_ok=True)
         with open(path, "w") as f:
             json.dump(sorted(stems), f)
