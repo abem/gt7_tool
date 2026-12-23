@@ -15,6 +15,7 @@
 (一致率・被覆率・走行方向・距離)で決める。どれとも一致しない完全な 1 周は、新しいレイアウトとして登録する。
 """
 import argparse
+import collections
 import contextlib
 import fcntl
 import json
@@ -38,6 +39,9 @@ MATCH_DIST_TOL = 0.05       # 距離の差(完全な 1 周のとき。オーバ�
 CLOSED_M = 60.0             # 始点と終点がこれ以内なら完全な 1 周
 MIN_LAP_M = 1000.0
 JUMP_M = 120.0              # 1 サンプルでこれを超える移動は瞬間移動(他のモジュールと同じ)
+# ライブの判定の取り消し: 直近 STRAY_WINDOW 点(約 500m)のうち STRAY_MIN 点(約 200m)が、軌跡の外か逆向き
+STRAY_WINDOW = 25
+STRAY_MIN = 10
 LIVE_MIN_POINTS = 25        # ライブで判定を始める点の数(約 500m)
 MIN_LAYOUT_LAPS = 2         # この周回数が揃うまで、レイアウトを確定として扱わない(コースカット等の 1 回きりを出さない)
 # これより大きい記録(展開後)は読まない。解析には大きさの約 3 倍のメモリが要る(実測 300MB で 880MB)。
@@ -133,18 +137,21 @@ class Matcher:
         self.forward = 0
         self.moves = 0
         self.covered = set()
+        self.recent = collections.deque(maxlen=STRAY_WINDOW)     # 直近の点が外れていたか(外・逆向き)
         self._last = None
 
     def add(self, x, z):
         self.total += 1
         near = self.layout.near(x, z)
         if not near:
+            self.recent.append(True)
             self._last = None
             return
         self.inside += 1
         self.covered.update(near)
         n = len(self.layout.points)
         here = near[0]
+        backward = False
         if self._last is not None:
             # 立体交差・並走区間では別の区間の点も近くにある。前の点から見て自然に続く点を優先する
             here = min(near, key=lambda i: min((i - self._last) % n, (self._last - i) % n))
@@ -153,12 +160,20 @@ class Matcher:
                 self.moves += 1
                 if delta < n / 2:
                     self.forward += 1
+                else:
+                    backward = True
+        self.recent.append(backward)
         self._last = here
 
     def fits(self):
         """ここまでの点が、このレイアウトを同じ向きに走っていると言えるか。"""
         return (self.total > 0 and self.inside >= MATCH_MIN_INSIDE * self.total and
                 self.moves > 0 and self.forward >= MATCH_MIN_FORWARD * self.moves)
+
+    def strayed(self):
+        """直近の走行が、このレイアウトから外れているか。fits() は通算の割合なので、判定の直後は数十 m の
+        コースアウトで偽になり、長く走った後は別の道へ入っても偽にならない。取り消しには直近だけを見る。"""
+        return sum(self.recent) >= STRAY_MIN
 
     def cover(self):
         return len(self.covered) / max(1, len(self.layout.points))
@@ -191,29 +206,40 @@ class LiveMatcher:
     """走行中の判定。候補が 1 つに絞れるまで None を返す(誤った名前を出さない)。"""
 
     def __init__(self, layouts):
+        self.result = self.carried = None
+        self._revoked = set()
         self.set_layouts(layouts)
 
     def set_layouts(self, layouts):
         self.layouts = list(layouts)
-        self.reset()
+        revoked = self._revoked
+        self.reset(carry=True)
+        self._revoked = revoked          # 同じ周の中で取り消した判定は、一覧が替わっても戻さない
 
-    def reset(self):
+    def reset(self, carry=False):
+        """新しい周の照合を始める。carry なら、今の判定を次に確定するまで引き継ぐ(位置が連続する周の変わり目)。"""
+        self.carried = (self.result or self.carried) if carry else None
         self.path = PathBuilder()
         self.matchers = [Matcher(lay) for lay in self.layouts]
         self.result = None
+        self._revoked = set()
 
     def add(self, x, z):
-        """位置を足し、確定したレイアウトか None を返す。確定後は reset まで変わらない。"""
-        if self.result is not None:
-            return self.result
+        """位置を足し、確定した(または引き継いだ)レイアウトか None を返す。
+        確定・引き継ぎの後も照合を続け、軌跡が外れたら取り消す。"""
         if self.path.add(x, z):
             for m in self.matchers:
                 m.add(*self.path.points[-1])
-            if len(self.path.points) >= LIVE_MIN_POINTS:
-                hits = [m for m in self.matchers if m.fits()]
+            current = self.result or self.carried
+            if current and any(m.layout.id == current.id and m.strayed() for m in self.matchers):
+                self._revoked.add(current.id)
+                self.result = self.carried = None
+            if self.result is None and len(self.path.points) >= LIVE_MIN_POINTS:
+                hits = [m for m in self.matchers
+                        if m.layout.id not in self._revoked and m.fits() and not m.strayed()]
                 if len(hits) == 1:
                     self.result = hits[0].layout
-        return self.result
+        return self.result or self.carried
 
 
 # ---------------------------------------------------------------- 索引

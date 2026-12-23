@@ -237,6 +237,15 @@
         }
         const k = currentKey();
         if (!k) {
+            // コース判定が取り消された(unknown)・車種が不明: 前の組み合わせの過去ベストを外して待つ
+            if (state.key !== null) {
+                if (state.enabled) {
+                    revert();
+                }
+                state.key = null;
+                state.token++;
+                state.loading = false;
+            }
             return;
         }
         if (k.key !== state.key) {

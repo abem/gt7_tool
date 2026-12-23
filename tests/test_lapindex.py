@@ -269,3 +269,123 @@ def test_pace_model_adds_time_already_lost():
     assert m.predict([row(0.4, 100.0)])[0] == pytest.approx(100_000)
     assert m.predict([row(0.5, 110.0)])[0] == pytest.approx(105_000)   # 半分で 5 秒遅れ → 残りはいつもどおり
     assert m.predict([row(1.0, 110.0)])[0] == pytest.approx(110_000)
+
+
+# ---------------------------------------------------------------- 走行中の判定の取り消し(#2374)
+
+def dense(*corners, step=1.0):
+    """折れ線を step [m] 間隔の位置にする。"""
+    pts = [corners[0]]
+    for (x0, z0), (x1, z1) in zip(corners, corners[1:]):
+        n = max(1, int(math.hypot(x1 - x0, z1 - z0) / step))
+        pts += [(x0 + (x1 - x0) * k / n, z0 + (z1 - z0) * k / n) for k in range(1, n + 1)]
+    return pts
+
+
+# 序盤(z=0 の直線の 700m)を共有する、長いコースと短いコース
+LONG = dense((0, 0), (1200, 0), (1200, 800), (0, 800), (0, 0))
+SHORT = dense((0, 0), (700, 0), (700, 800), (0, 800), (0, 0))
+
+
+def layout_of(pts, layout_id=1):
+    pb = lapindex.PathBuilder()
+    for p in pts:
+        pb.add(*p)
+    return lapindex.Layout(layout_id, "L%d" % layout_id, pb.distance, pb.points, 5)
+
+
+def drive(lm, pts):
+    return [r.id if r else None for r in (lm.add(x, z) for x, z in pts)]
+
+
+def test_live_matcher_withdraws_when_the_path_leaves_the_layout():
+    lm = lapindex.LiveMatcher([layout_of(LONG)])
+    ids = drive(lm, SHORT)
+    assert ids[600] == 1                                        # 共有区間では長い方に確定する
+    lost_at = next(i for i in range(600, len(ids)) if ids[i] is None)
+    assert 850 <= lost_at <= 1100                               # 分かれて(700m)から約 200m で取り消す
+    assert set(ids[lost_at:]) == {None}                         # 同じ周のうちに、同じ名前へ戻らない
+    lm.reset()
+    assert drive(lm, LONG)[-1] == 1                             # 次の周は判定し直す
+
+
+@pytest.mark.parametrize("name,path", [
+    ("150m のコースアウト", dense((0, 0), (600, 0), (640, -60), (740, -60), (780, 0), (1200, 0), (1200, 800),
+                                  (0, 800), (0, 0))),
+    ("位置の乱れ", [(x, z + 60) if 700 <= i < 750 or i % 400 == 390 else (x, z) for i, (x, z) in enumerate(LONG)]),
+    ("短い後退", LONG[:900] + LONG[840:900][::-1] + LONG[840:]),
+])
+def test_live_matcher_keeps_the_layout_through_brief_disturbance(name, path):
+    ids = drive(lapindex.LiveMatcher([layout_of(LONG)]), path)
+    first = ids.index(1)
+    assert set(ids[first:]) == {1}, name
+
+
+def run_telemetry(tmp_path, monkeypatch, layouts, laps):
+    """受信ループに laps(周ごとの位置)を流し、配信したサンプルを (周, course.id) で返す。"""
+    monkeypatch.setattr(main, "LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "CHECKPOINT_FILE", str(tmp_path / ".cp"))
+    monkeypatch.setattr(main, "CHECKPOINT_FILE_LEGACY", str(tmp_path / ".cp0"))
+    monkeypatch.setattr(main, "request_index_update", lambda: None)
+    monkeypatch.setattr(main, "broadcast_queue", asyncio.Queue())
+    monkeypatch.setattr(main, "_live_layouts", layouts)
+
+    async def no_broadcast():
+        await asyncio.Event().wait()
+    monkeypatch.setattr(main, "broadcast_consumer_task", no_broadcast)
+    monkeypatch.setattr(main, "save_lap_to_file", lambda *a, **k: None)
+    frames = [(x, z, no) for no, pts in enumerate(laps, 1) for x, z in pts]
+    it = iter(enumerate(frames, 1))
+
+    class Client:
+        last_recv_ts = None
+        heartbeat_interval = 10
+
+        def __init__(self, *a, **k):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def send_heartbeat(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def receive(self):
+            try:
+                i, (x, z, no) = next(it)
+            except StopIteration:
+                raise asyncio.CancelledError
+            self.last_recv_ts = 1e9 + i / 60
+            return {"package_id": i, "speed_kmh": 200.0, "speed_ms": 200 / 3.6, "position_x": x, "position_z": z,
+                    "lap_count": no, "car_id": 63, "current_fuel": 50, "fuel_capacity": 100,
+                    "flags": {"car_on_track": True}}
+
+    class Decoder:
+        def decrypt(self, d):
+            return d
+
+        def parse(self, d):
+            return dict(d)
+    monkeypatch.setattr(main, "GT7TelemetryClient", Client)
+    monkeypatch.setattr(main, "GT7Decoder", Decoder)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main.telemetry_background_task())
+    out = []
+    while not main.broadcast_queue.empty():
+        s = json.loads(main.broadcast_queue.get_nowait())
+        out.append((s["lap_count"], s["course"]["id"]))
+    return out
+
+
+def test_telemetry_loop_drops_a_carried_course_that_no_longer_matches(tmp_path, monkeypatch):
+    other = dense((0, 0), (0, -900), (-900, -900), (-900, 0), (0, 0))
+    sent = run_telemetry(tmp_path, monkeypatch, [layout_of(LONG, 7)], [LONG, other, LONG])
+    lap2 = [c for no, c in sent if no == 2]
+    assert lap2[0] == "layout_7"                                # 周が変わった直後は引き継ぐ
+    assert lap2[-1] == "unknown"                                # 違う道と分かれば取り消す
+    assert "layout_7" not in lap2[lap2.index("unknown"):]
+    lap3 = [c for no, c in sent if no == 3]
+    assert lap3[0] == "unknown" and lap3[-1] == "layout_7"      # 取り消した名前は引き継がない

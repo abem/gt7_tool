@@ -142,6 +142,17 @@ with sync_playwright() as pw:
     ev(pg,"document.getElementById('car-id').textContent='8888'"); pg.wait_for_timeout(11000)     # 8888 に変わる → 9999 の古い読み込みが終わる
     chk('組み合わせが変わっても、各組み合わせの取得は1回だけ(古い読み込みの完了で二重に始めない)',log['by_car'].get('8888')==1 and log['by_car'].get('9999')==1,log['by_car'])
     chk('pageerror 0(競合)',not errs,errs); b.close()
+    # ---- 8e. コース判定が取り消されたら(unknown)、前のコースの過去ベストを外す(#2374) ----
+    b,pg,errs,log=mk(pw); play(pg,PLAY)
+    chk('(前提)過去のベストが基準',abs((ev(pg,"analysisState.refLap&&analysisState.refLap.totalTime") or 0)-83.589)<0.002)
+    ev(pg,"replayState.playing=false"); pg.wait_for_timeout(500)
+    cid=ev(pg,"document.getElementById('course-name').dataset.courseId")
+    ev(pg,"document.getElementById('course-name').dataset.courseId=''"); pg.wait_for_timeout(1500)
+    lab=ev(pg,"document.getElementById('ref-source').textContent")
+    chk('unknown になると、前のコースの過去ベストを基準から外す',ev(pg,"analysisState.refLap===null||Math.abs(analysisState.refLap.totalTime-83.589)>0.002") and '過去のベスト 1:23.589' not in lab,lab)
+    n_list=log['list']; ev(pg,f"document.getElementById('course-name').dataset.courseId={json.dumps(cid)}"); pg.wait_for_timeout(1500)
+    chk('同じコースに戻れば、取り直さずに基準へ戻す',abs((ev(pg,"analysisState.refLap&&analysisState.refLap.totalTime") or 0)-83.589)<0.002 and log['list']==n_list,(log['list'],n_list))
+    chk('pageerror 0(判定の取り消し)',not errs,errs); b.close()
     # ---- 9. レイアウト ----
     for vw,vh in ((390,844),(1920,1080)):
         b,pg,errs,log=mk(pw,vw=vw,vh=vh); play(pg,PLAY,wait=3000)

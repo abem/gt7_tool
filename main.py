@@ -693,7 +693,6 @@ async def telemetry_background_task():
     current_lap_number = 0
     checkpoint_written = 0      # チェックポイントへ書き込み済みのサンプル数(#621)
     last_pos = None             # 直前のサンプルの位置(x, z)。記録の区切り(瞬間移動)の判定に使う(#617)
-    course_carried = None       # 前のラップで確定したレイアウト。今のラップで確定するまで引き継ぐ(#618)
     idle_since = None           # 停車が始まった時刻
     # パケットロス計測(#434 P1): 受理されなかった/破棄されたパケットの累積カウント。
     packet_loss_count = 0
@@ -788,17 +787,16 @@ async def telemetry_background_task():
                     current_lap_number = lap_count
 
                 # コース: 走行軌跡を既知のレイアウトと照合する(lapindex)。候補が 1 つに絞れるまでは
-                # unknown にし、誤った名前を出さない。ラップが変わっても位置が連続なら前の結果を引き継ぎ、
-                # 新しいラップの照合で違うと分かれば置き換える。区切りと、蓄積の無い間の瞬間移動では白紙に戻す
+                # unknown にし、誤った名前を出さない。ラップが変わっても位置が連続なら前の結果を引き継ぐ(#618)。
+                # 確定・引き継ぎの後も照合を続け、軌跡が外れたら unknown に戻す。区切りと、蓄積の無い間の瞬間移動では白紙に戻す
                 jumped = split_reason or _record_split_reason(
                     last_pos, parsed, lap_count, current_lap_number, time_delta)
                 if jumped or lap_count != current_lap_number:
-                    course_carried = None if jumped else (course_live.result or course_carried)
-                    course_live.reset()
+                    course_live.reset(carry=not jumped)
                 if course_layouts is not _live_layouts and course_live.result is None:
                     course_layouts = _live_layouts
                     course_live.set_layouts(course_layouts)
-                layout = course_live.add(parsed.get("position_x"), parsed.get("position_z")) or course_carried
+                layout = course_live.add(parsed.get("position_x"), parsed.get("position_z"))
                 parsed["course"] = layout.as_course() if layout else dict(COURSE_UNKNOWN)
 
                 # 燃料計算

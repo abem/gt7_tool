@@ -178,6 +178,7 @@ ws.onmessage = (event) => {
 #### レイアウト `/api/layouts`
 
 - `GET /api/layouts`: 走行軌跡から見つけたレイアウトの一覧（`id` / `course_id` / `name` / `display_name` / `distance_m` / `laps`）。
+- 走行中の `course` は、軌跡が 1 つのレイアウトに絞れるまで `id: "unknown"`。確定した後も照合を続け、軌跡が外れたら `unknown` に戻る。
 - `POST /api/layouts/{id}`: `{"name": "..."}` で名前を付ける（60 文字まで。空文字で既定の名前に戻す）。別サイトからの要求は 403、無い id は 404。
 
 ### 4. ラップインポート `/api/laps/import`
