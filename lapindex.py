@@ -43,6 +43,10 @@ JUMP_M = 120.0              # 1 サンプルでこれを超える移動は瞬間
 # ライブの判定の取り消し: 直近 STRAY_WINDOW 点(約 500m)のうち STRAY_MIN 点(約 200m)が、軌跡の外か逆向き
 STRAY_WINDOW = 25
 STRAY_MIN = 10
+# 取り消しからの復帰: STRAY_WINDOW 点がすべて軌跡の上で、外れる前から進んだ距離が、走った距離と
+# RETURN_TOL_M 以内で合う(ピット・コースアウトは合う。別の道を通って合流しただけなら合わない)
+RETURN_TOL_M = 200.0
+VARIANT_OVERLAP = 0.75      # 互いの点のこの割合以上が同じ向きに重なれば、同じコースの別版(ピット版など)とみなす
 LIVE_MIN_POINTS = 25        # ライブで判定を始める点の数(約 500m)
 MIN_LAYOUT_LAPS = 2         # この周回数が揃うまで、レイアウトを確定として扱わない(コースカット等の 1 回きりを出さない)
 # これより大きい記録(展開後)は読まない。解析には大きさの約 3 倍のメモリが要る(実測 300MB で 880MB)。
@@ -139,9 +143,12 @@ class Matcher:
         self.moves = 0
         self.covered = set()
         self.recent = collections.deque(maxlen=STRAY_WINDOW)     # 直近の点が外れていたか(外・逆向き)
+        self.anchor = None          # 外れる前の (軌跡の点の番号, 走行距離)
+        self._odometer = 0.0
         self._last = None
 
-    def add(self, x, z):
+    def add(self, x, z, odometer=0.0):
+        self._odometer = odometer
         self.total += 1
         near = self.layout.near(x, z)
         if not near:
@@ -176,6 +183,22 @@ class Matcher:
         コースアウトで偽になり、長く走った後は別の道へ入っても偽にならない。取り消しには直近だけを見る。"""
         return sum(self.recent) >= STRAY_MIN
 
+    def mark(self):
+        """今の位置を、外れる前の位置として覚える。"""
+        if self._last is not None:
+            self.anchor = (self._last, self._odometer)
+
+    def returned(self):
+        """取り消した後、軌跡の上に戻り続けているか。fits()(通算の割合)は使わない。"""
+        if len(self.recent) < STRAY_WINDOW or any(self.recent) or self.anchor is None:
+            return False
+        index, odometer = self.anchor
+        n, length = len(self.layout.points), self.layout.distance
+        if length <= 0:
+            return False
+        diff = (self._odometer - odometer - (self._last - index) % n / n * length) % length
+        return min(diff, length - diff) <= RETURN_TOL_M
+
     def cover(self):
         return len(self.covered) / max(1, len(self.layout.points))
 
@@ -207,40 +230,91 @@ class LiveMatcher:
     """走行中の判定。候補が 1 つに絞れるまで None を返す(誤った名前を出さない)。"""
 
     def __init__(self, layouts):
-        self.result = self.carried = None
-        self._revoked = set()
+        self._variants = {}
+        self.track = None           # 追っている判定の Matcher(周をまたいで持つ)
+        self.lost_at = None         # 取り消したときの走行距離。取り消していなければ None
+        self.result = None
+        self.odometer = 0.0
         self.set_layouts(layouts)
 
     def set_layouts(self, layouts):
         self.layouts = list(layouts)
-        revoked = self._revoked
+        self._variants.clear()
+        revoked = getattr(self, "_revoked", set())
         self.reset(carry=True)
-        self._revoked = revoked          # 同じ周の中で取り消した判定は、一覧が替わっても戻さない
+        self._revoked = revoked          # 同じ周の中で取り消した判定は、一覧が替わっても確定し直さない
+        if self.track:
+            self.track.layout = next((l for l in self.layouts if l.id == self.track.layout.id), self.track.layout)
 
     def reset(self, carry=False):
-        """新しい周の照合を始める。carry なら、今の判定を次に確定するまで引き継ぐ(位置が連続する周の変わり目)。"""
-        self.carried = (self.result or self.carried) if carry else None
+        """新しい周の照合を始める。carry なら、追っている判定(取り消し中も含む)を引き継ぐ。
+        carry しないのは、位置が連続しないとき(瞬間移動・区切り)。"""
+        if not carry:
+            self.track = self.lost_at = None
         self.path = PathBuilder()
         self.matchers = [Matcher(lay) for lay in self.layouts]
         self.result = None
         self._revoked = set()
 
+    @property
+    def current(self):
+        return self.track.layout if self.track and self.lost_at is None else None
+
     def add(self, x, z):
         """位置を足し、確定した(または引き継いだ)レイアウトか None を返す。
-        確定・引き継ぎの後も照合を続け、軌跡が外れたら取り消す。"""
-        if self.path.add(x, z):
+        確定の後も照合を続け、軌跡が外れたら取り消し、戻り続けたら復帰させる。"""
+        before = self.path.distance
+        stepped = self.path.add(x, z)
+        self.odometer += self.path.distance - before       # 点を足さないサンプルの移動も数える
+        if stepped:
+            point = self.path.points[-1]
             for m in self.matchers:
-                m.add(*self.path.points[-1])
-            current = self.result or self.carried
-            if current and any(m.layout.id == current.id and m.strayed() for m in self.matchers):
-                self._revoked.add(current.id)
-                self.result = self.carried = None
+                m.add(*point, self.odometer)
+            if self.track:
+                if self.track not in self.matchers:
+                    self.track.add(*point, self.odometer)
+                self._follow()
             if self.result is None and len(self.path.points) >= LIVE_MIN_POINTS:
                 hits = [m for m in self.matchers
-                        if m.layout.id not in self._revoked and m.fits() and not m.strayed()]
+                        if m.layout.id not in self._revoked and m.fits() and not m.strayed()
+                        and not self._blocked(m.layout)]
                 if len(hits) == 1:
-                    self.result = hits[0].layout
-        return self.result or self.carried
+                    self.track, self.lost_at, self.result = hits[0], None, hits[0].layout
+                    self.track.mark()
+        return self.current
+
+    def _follow(self):
+        """追っている判定の、取り消しと復帰。"""
+        if self.lost_at is None:
+            if self.track.strayed():
+                self.lost_at = self.odometer
+                self._revoked.add(self.track.layout.id)
+                self.result = None
+            elif not any(self.track.recent):
+                self.track.mark()
+        elif self.track.returned():
+            self.lost_at = None
+            self.result = self.track.layout
+
+    def _blocked(self, layout):
+        """追っている判定の別版(ピット版など)へは切り替えない。取り消してから 1 周分を走るまでは同じ。
+        登録周回の多い方(本線)へは、いつでも切り替えられる。"""
+        if not self.track or layout.id == self.track.layout.id or layout.laps > self.track.layout.laps:
+            return False
+        if self.lost_at is not None and self.odometer - self.lost_at >= self.track.layout.distance:
+            return False                 # 1 周走っても戻らない: 本当に別の道を走っている
+        key = (self.track.layout.id, layout.id)
+        if key not in self._variants:
+            self._variants[key] = (_overlaps(self.track.layout, layout) and _overlaps(layout, self.track.layout))
+        return self._variants[key]
+
+
+def _overlaps(base, other):
+    """other の軌跡の大部分が、base の上を同じ向きに通るか。"""
+    m = Matcher(base)
+    for x, z in other.points:
+        m.add(x, z)
+    return m.inside >= VARIANT_OVERLAP * m.total and m.forward >= MATCH_MIN_FORWARD * m.moves
 
 
 # ---------------------------------------------------------------- 索引

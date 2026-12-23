@@ -389,3 +389,68 @@ def test_telemetry_loop_drops_a_carried_course_that_no_longer_matches(tmp_path, 
     assert "layout_7" not in lap2[lap2.index("unknown"):]
     lap3 = [c for no, c in sent if no == 3]
     assert lap3[0] == "unknown" and lap3[-1] == "layout_7"      # 取り消した名前は引き継がない
+
+
+# ---------------------------------------------------------------- 取り消した判定の復帰(レビュー B)
+# 4km の周回。奥の直線(z=800、x は 1200 → 0)の脇を通る
+
+def top_detour(offset):
+    """奥の直線で offset [m](正は内側、負は外側)へ出て、400m 走って戻る。"""
+    z = 800 - offset
+    return dense((0, 0), (1200, 0), (1200, 800), (900, 800), (800, z), (400, z), (300, 800), (0, 800), (0, 0))
+
+
+@pytest.mark.parametrize("offset", [20, 30, 40, -60])
+def test_live_matcher_comes_back_after_a_pit_lane_or_off_track(offset):
+    path = top_detour(offset) if offset > 0 else dense(
+        (0, 0), (1200, 0), (1200, 800), (800, 800), (780, 860), (480, 860), (460, 800), (0, 800), (0, 0))
+    lm = lapindex.LiveMatcher([layout_of(LONG)])
+    ids = drive(lm, LONG)
+    lm.reset(carry=True)
+    ids = drive(lm, path)
+    assert ids[-1] == 1                                          # 同じ周のうちに戻る
+    if abs(offset) <= 25:
+        assert set(ids) == {1}
+    else:
+        assert None in ids                                       # 外れている間は名前を出さない
+        assert ids[-500] == 1
+
+
+@pytest.mark.parametrize("offset", [30, 40])
+def test_live_matcher_does_not_switch_to_the_pit_layout(offset):
+    lm = lapindex.LiveMatcher([layout_of(LONG, 1), layout_of(top_detour(offset), 2)])
+    ids = drive(lm, LONG)
+    assert ids[-1] == 1
+    for path in (top_detour(offset), LONG):                      # ピットを通る周と、次の周
+        lm.reset(carry=True)
+        ids = drive(lm, path)
+        assert 2 not in ids and ids[-1] == 1
+
+
+@pytest.mark.parametrize("offset", [30, 40])
+def test_live_matcher_comes_back_when_the_pit_lane_crosses_the_line(offset):
+    """周の区切りがピットの中にあり、前の周の終わりと次の周の始めの 200m ずつがピット。"""
+    z = offset
+    full = dense((600, 0), (1200, 0), (1200, 800), (0, 800), (0, 0), (600, 0))
+    into = dense((600, 0), (1200, 0), (1200, 800), (0, 800), (0, 0), (300, 0), (400, z), (600, z))
+    out = dense((600, z), (800, z), (900, 0), (1200, 0), (1200, 800), (0, 800), (0, 0), (600, 0))
+    pit = dense((600, z), (800, z), (900, 0), (1200, 0), (1200, 800), (0, 800), (0, 0), (300, 0), (400, z), (600, z))
+    lm = lapindex.LiveMatcher([layout_of(full, 1), layout_of(pit, 2)])
+    assert drive(lm, full)[-1] == 1
+    for path in (into, out, full):
+        lm.reset(carry=True)
+        ids = drive(lm, path)
+        assert 2 not in ids
+    assert set(ids) == {1}
+
+
+def test_live_matcher_leaves_a_pit_layout_for_the_main_course():
+    """先にピット版が確定しても(ピットから出た周など)、周回の多い本線へは移れる。"""
+    main_line, pit = layout_of(LONG, 1), layout_of(top_detour(40), 2)
+    main_line.laps, pit.laps = 20, 2
+    lm = lapindex.LiveMatcher([main_line, pit])
+    assert drive(lm, top_detour(40))[-1] == 2
+    for _ in range(2):
+        lm.reset(carry=True)
+        ids = drive(lm, LONG)
+    assert set(ids) == {1}
