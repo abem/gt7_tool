@@ -20,6 +20,8 @@ gt7data/ のラップ記録を「期間・容量上限」でローテーショ�
      索引を更新できないときは、ベストを消さないよう --apply を拒否する(exit 2 → ラッパーが通知)。
      索引が読めていない記録(壊れ・I/O エラー・大きすぎる)も、ベストかどうか分からないので対象にしない。
      どれも、.json / .json.gz を除いた名前で照合する(圧縮しても保護が続く)。
+     読めていない記録の大きさは容量(max_total_gb)の計算に入れない(読める記録が代わりに退避されないように)。
+     件数と合計サイズは、新しい記録が増えたときだけ通知する。
   5. 50%セーフティ: 対象が候補総数の50%を超える場合は誤設定とみなし中断する。
   6. 命名一致のみ: main.py の保存命名(LAP_FILE_RE)に完全一致するファイルだけを
      扱う。変則名・BU・他ファイルには一切触れない。
@@ -49,6 +51,7 @@ SAFETY_FRACTION = 0.5
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 sys.path.insert(0, REPO_ROOT)
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import lapindex  # noqa: E402  標準ライブラリだけで動く
 import lapstore  # noqa: E402
 
@@ -121,6 +124,46 @@ def protected_names(data_dir, retention):
     return {n for n in os.listdir(data_dir) if LAP_FILE_RE.match(n) and lapstore.lap_stem(n) in stems}
 
 
+def unreadable_files(data_dir):
+    """読めていない記録の実ファイル: 名前 -> 理由。"""
+    bad = lapindex.unreadable(data_dir)
+    return {n: bad[lapstore.lap_stem(n)] for n in sorted(os.listdir(data_dir))
+            if LAP_FILE_RE.match(n) and lapstore.lap_stem(n) in bad}
+
+
+UNREADABLE_STATE = ".unreadable_notified.json"
+
+
+def notify_unreadable(data_dir, files, log_dir, send=None):
+    """読めていない記録の件数と合計サイズを通知する。前に通知した記録だけなら、何もしない。
+    通知できなくても、退避の処理は続ける。"""
+    path = os.path.join(log_dir, UNREADABLE_STATE)
+    try:
+        with open(path) as f:
+            known = set(json.load(f))
+    except (OSError, ValueError, TypeError):
+        known = set()
+    stems = {lapstore.lap_stem(n) for n in files}
+    if stems == known:
+        return
+    try:
+        if stems - known:
+            size = sum(os.path.getsize(os.path.join(data_dir, n)) for n in files)
+            if send is None:
+                import alert_notify         # このスクリプトと同じフォルダ
+                send = alert_notify.alert
+            send(
+                "gt7data: 読み取れない記録があります",
+                f"読み取れない記録 {len(files)} 件、合計 {size / 1e9:.2f}GB。自動では退避も削除もせず、"
+                f"容量の上限の計算にも入れません。rotate のログ(UNREADABLE)を見て、要らなければ消してください。",
+                urgency="normal")
+        os.makedirs(log_dir, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(sorted(stems), f)
+    except Exception as e:          # noqa: BLE001
+        logging.warning(f"読み取れない記録の通知に失敗: {e}")
+
+
 def scan_candidates(data_dir):
     """命名一致ファイルのみを (recorded_at昇順) で返す。変則名は対象外として記録。"""
     candidates = []
@@ -141,8 +184,8 @@ def scan_candidates(data_dir):
     return candidates, skipped
 
 
-def select_targets(candidates, keep, retention, now):
-    """選定ロジック(優先順: 保護リスト → 年齢 → 容量)。"""
+def select_targets(candidates, keep, retention, now, uncounted=()):
+    """選定ロジック(優先順: 保護リスト → 年齢 → 容量)。uncounted は容量の計算に入れないファイル名。"""
     age_limit = now - timedelta(days=retention["max_age_days"])
     cap_bytes = retention["max_total_gb"] * (1024 ** 3)
 
@@ -157,7 +200,7 @@ def select_targets(candidates, keep, retention, now):
         else:
             remaining.append(c)
 
-    remaining_total = sum(c["size"] for c in remaining) + sum(c["size"] for c in kept)
+    remaining_total = sum(c["size"] for c in remaining) + sum(c["size"] for c in kept if c["name"] not in uncounted)
     # 容量超過分を古い順に対象へ(保護分は除外済み。保護分のサイズは総量に含める)
     for c in remaining:
         if remaining_total <= cap_bytes:
@@ -235,16 +278,18 @@ def main():
             added, gone = lapindex.update_index(data_dir, log=logging.info)
             logging.info(f"lap index: added={added} removed={gone}")
         keep = protected_names(data_dir, retention)
-        unreadable = lapindex.unreadable(data_dir)
+        unreadable = unreadable_files(data_dir)
     except Exception as e:      # noqa: BLE001  ベストが分からないまま消さない
         logging.error(f"REFUSED: 周回の索引を使えないため、ベスト周回を保護できません: {e}")
         return 2
     if unreadable:
         logging.warning(f"読み取れない記録 {len(unreadable)} 件は、退避の対象から外します")
-        for stem, reason in sorted(unreadable.items()):
-            logging.warning(f"  UNREADABLE: {stem}: {reason}")
+        for name, reason in unreadable.items():
+            logging.warning(f"  UNREADABLE: {name}: {reason}")
+    if args.apply:
+        notify_unreadable(data_dir, unreadable, args.log_dir)
     candidates, skipped = scan_candidates(data_dir)
-    targets, kept = select_targets(candidates, keep, retention, now)
+    targets, kept = select_targets(candidates, keep, retention, now, unreadable)
 
     total_size = sum(c["size"] for c in candidates)
     target_size = sum(c["size"] for c, _ in targets)

@@ -2,11 +2,14 @@
 
     python -m pytest tests/test_record_protection.py
 """
+import fcntl
 import gzip
 import importlib.util
 import json
 import os
 import sys
+import threading
+import time
 
 import pytest
 
@@ -217,3 +220,72 @@ def test_emergency_keeps_unreadable_recordings(d, emergency, capsys):
     write(d, 2, lap(ring(400, 300), dt=0.12))
     assert bad in emergency()[0]
     assert "読み取れない記録 1 件" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 読めていない記録と容量(レビュー A)
+
+@pytest.fixture
+def over_cap(d):
+    """読める周回 4 本と、大きすぎて読めない古い記録 1 本。容量の上限は、読める分が収まる大きさ。"""
+    readable = {write(d, i, lap(ring(400, 300), dt=0.09 + i / 100), gz=False) for i in range(1, 5)}
+    big = "2026-11-01_10_00_00_CAR-63_Lap-2.json"
+    size = sum((d / n).stat().st_size for n in readable)
+    (d / big).write_bytes(b"x" * size * 3)
+    return readable, big, {"enabled": True, "max_age_days": 99999, "keep_best_laps": 1,
+                           "max_total_gb": size * 1.5 / 1024 ** 3}
+
+
+@pytest.fixture
+def alerts(monkeypatch):
+    sys.path.insert(0, SCRIPTS)
+    import alert_notify
+    sent = []
+    monkeypatch.setattr(alert_notify, "alert", lambda *a, **k: sent.append((a, k)))
+    return sent
+
+
+def test_rotation_does_not_count_unreadable_recordings(d, tmp_path, monkeypatch, over_cap, alerts):
+    readable, big, retention = over_cap
+    monkeypatch.setattr(lapindex, "MAX_RECORD_BYTES", (d / big).stat().st_size - 1)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"data_retention": retention}))
+    monkeypatch.setattr(sys, "argv", ["x", "--apply", "--data-dir", str(d), "--config", str(cfg),
+                                      "--log-dir", str(tmp_path / "l")])
+    assert rotate.main() == 0
+    assert readable | {big} <= set(os.listdir(d))
+    assert len(alerts) == 1 and "1 件" in alerts[0][0][1] and "GB" in alerts[0][0][1]
+    assert rotate.main() == 0
+    assert len(alerts) == 1                              # 同じ記録は、二度は通知しない
+    (d / "2026-11-02_10_00_00_CAR-63_Lap-2.json").write_bytes(b"broken")
+    assert rotate.main() == 0
+    assert len(alerts) == 2 and "2 件" in alerts[1][0][1]  # 増えたら通知する
+
+
+def test_emergency_does_not_count_unreadable_recordings(d, emergency, monkeypatch, over_cap):
+    readable, big, retention = over_cap
+    monkeypatch.setattr(lapindex, "MAX_RECORD_BYTES", (d / big).stat().st_size - 1)
+    with open(guard.CONFIG_PATH, "w") as f:
+        json.dump({"data_retention": retention}, f)
+    left, sent = emergency()
+    assert left == readable | {big}
+    assert any("読み取れない記録" in a[0][0] and "1 件" in a[0][1] for a in sent)
+
+
+# ---------------------------------------------------------------- 索引のロック待ち(レビュー C)
+
+def test_emergency_alert_is_not_blocked_by_the_index_lock(d, emergency, monkeypatch):
+    names = {write(d, 1, lap(ring(400, 300))), write(d, 2, lap(ring(400, 300)))}
+    monkeypatch.setattr(guard, "LOCK_WAIT_S", 1, raising=False)
+    holder = open(d / lapindex.LOCK_NAME, "w")
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    release = threading.Timer(8, holder.close)           # 期限が無ければ、ここまで待ってしまう
+    release.start()
+    try:
+        started = time.monotonic()
+        left, sent = emergency()
+        assert time.monotonic() - started < 5
+    finally:
+        release.cancel()
+        holder.close()
+    assert left == names
+    assert len(sent) == 1 and sent[0][1]["urgency"] == "critical" and "退避していません" in sent[0][0][1]

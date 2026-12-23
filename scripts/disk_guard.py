@@ -16,7 +16,8 @@ openclawゲートウェイまで巻き添えでクラッシュした。
     trashへ退避(50%セーフティは当日の手動対応と同じ手法でバッチ分割して
     回避。ただし物理削除はしない=14日猶予は維持)。
     退避の前に周回の索引を更新する。索引を使えないときはベスト周回を保護できないので、
-    退避せず critical で通知する。
+    退避せず critical で通知する。索引のロックは LOCK_WAIT_S だけ待つ(緊急通知を遅らせない)。
+    読めていない記録の大きさは容量の計算に入れず、件数と合計サイズを(新しく増えたときだけ)通知する。
     非期限切れtrashの早期物理削除は本スクリプトでは行わない
     (本家スクリプトの「上書きフラグを意図的に設けない」設計意図を尊重し、
     最終判断は常に人に委ねる)。
@@ -57,6 +58,7 @@ STATE_FILE = os.path.join(LOG_DIR, "disk_guard_state.json")
 WARN_PCT = 85
 EMERGENCY_PCT = 90
 BATCH = 1200
+LOCK_WAIT_S = 60      # 別の索引の更新を待つ上限。超えたら退避せずに通知する
 COOLDOWN_HOURS = {"warn": 12, "emergency": 3, "failed": 3, "stale": 24}
 
 # 週次ジョブ: ログ名の接頭辞 → 説明(通知文に使う)。ログ名は <接頭辞>_YYYYMMDD_HHMMSS.log
@@ -114,19 +116,20 @@ def emergency_stage_to_trash(retention):
     バッチ回避手法は2026-09-15の手動対応(staged_rotate.py)と同一。"""
     now = datetime.now()
     try:
-        R.lapindex.update_index(DATA_DIR, log=print)
+        R.lapindex.update_index(DATA_DIR, log=print, lock_timeout=LOCK_WAIT_S)
         keep = R.protected_names(DATA_DIR, retention)
-        unreadable = R.lapindex.unreadable(DATA_DIR)
+        unreadable = R.unreadable_files(DATA_DIR)
     except Exception as e:
         raise IndexUnusable(f"{type(e).__name__}: {e}") from e
     if unreadable:
         print(f"disk_guard: 読み取れない記録 {len(unreadable)} 件は、退避の対象から外します")
+    R.notify_unreadable(DATA_DIR, unreadable, LOG_DIR, send=alert)
     dest = os.path.join(TRASH_DIR, now.strftime("%Y%m%d"))
     os.makedirs(dest, exist_ok=True)
     moved_total = 0
     for _ in range(20):  # 暴走防止の上限(candidates全件を回るには十分な回数)
         candidates, _ = R.scan_candidates(DATA_DIR)
-        targets, _ = R.select_targets(candidates, keep, retention, now)
+        targets, _ = R.select_targets(candidates, keep, retention, now, unreadable)
         if not targets:
             break
         batch = targets[:BATCH]

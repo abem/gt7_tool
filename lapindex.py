@@ -24,6 +24,7 @@ import os
 import sqlite3
 import struct
 import sys
+import time
 
 import lapstore
 
@@ -343,12 +344,28 @@ def _add_failure(con, stem, reason, attempts, st):
                 (stem, attempts, st and st.st_size, st and st.st_mtime_ns))
 
 
-def update_index(data_dir, rebuild=False, log=lambda msg: None):
+def _lock(f, timeout_s):
+    """索引の更新の排他。timeout_s があれば、それだけ待っても取れないときは TimeoutError。"""
+    if timeout_s is None:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("索引のロックが %d 秒待っても空きません(別の更新が実行中)" % timeout_s)
+            time.sleep(0.2)
+
+
+def update_index(data_dir, rebuild=False, log=lambda msg: None, lock_timeout=None):
     """索引に無い記録を足し、読めなかった記録を読み直し、無くなった記録を外す。
     I/O エラーとメモリ不足は毎回、中身の壊れは MAX_PARSE_ATTEMPTS 回まで読み直す。
     @return (足した数, 外した数)"""
     with open(os.path.join(data_dir, LOCK_NAME), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)        # 同時に走る 2 つが、同じコースを別々に登録しないように
+        _lock(lock, lock_timeout)               # 同時に走る 2 つが、同じコースを別々に登録しないように
         files = {}
         for name in sorted(os.listdir(data_dir)):
             if lapstore.LAP_FILE_RE.match(name):
